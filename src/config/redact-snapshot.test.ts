@@ -1,938 +1,490 @@
+import { expectDefined } from "@openclaw/normalization-core";
 import { describe, expect, it } from "vitest";
+import { redactSnapshotTestHints as mainSchemaHints } from "../../test/helpers/config/redact-snapshot-test-hints.js";
+import { createWarnLogCapture } from "../logging/test-helpers/warn-log-capture.js";
+import type { ConfigUiHints } from "../shared/config-ui-hints-types.js";
+import { materializeRuntimeConfig } from "./materialize.js";
 import {
   REDACTED_SENTINEL,
   redactConfigSnapshot,
   restoreRedactedValues as restoreRedactedValues_orig,
 } from "./redact-snapshot.js";
-import { __test__ } from "./schema.hints.js";
-import type { ConfigUiHints } from "./schema.js";
-import type { ConfigFileSnapshot } from "./types.openclaw.js";
-import { OpenClawSchema } from "./zod-schema.js";
+import { replaceSensitiveValuesInRaw } from "./redact-snapshot.raw.js";
+import { makeSnapshot, restoreRedactedValues } from "./redact-snapshot.test-helpers.js";
+import { buildConfigSchemaCore } from "./schema.js";
+import type { OpenClawConfig } from "./types.openclaw.js";
 
-const { mapSensitivePaths } = __test__;
-
-type TestSnapshot<TConfig extends Record<string, unknown>> = ConfigFileSnapshot & {
-  parsed: TConfig;
-  resolved: TConfig;
-  config: TConfig;
-};
-
-function makeSnapshot<TConfig extends Record<string, unknown>>(
-  config: TConfig,
-  raw?: string,
-): TestSnapshot<TConfig> {
-  return {
-    path: "/home/user/.openclaw/config.json5",
-    exists: true,
-    raw: raw ?? JSON.stringify(config),
-    parsed: config,
-    resolved: config as ConfigFileSnapshot["resolved"],
-    valid: true,
-    config: config as ConfigFileSnapshot["config"],
-    hash: "abc123",
-    issues: [],
-    warnings: [],
-    legacyIssues: [],
-  } as unknown as TestSnapshot<TConfig>;
-}
-
-function restoreRedactedValues<TOriginal>(
-  incoming: unknown,
-  original: TOriginal,
-  hints?: ConfigUiHints,
-): TOriginal {
-  var result = restoreRedactedValues_orig(incoming, original, hints);
-  expect(result.ok).toBe(true);
-  return result.result as TOriginal;
+const apiKeyConfig = (apiKey: Record<string, unknown>, provider = "default") => ({
+  models: { providers: { [provider]: { apiKey } } },
+});
+const secretRef = { source: "env", provider: "default", id: "OPENAI_API_KEY" };
+const account = (id: string, token = REDACTED_SENTINEL) => ({ id, token });
+const secretAccount = (id: string, tokenId = id) => account(id, `synthetic-${tokenId}-token`);
+const providerAccounts = (id: string, ...accounts: ReturnType<typeof account>[]) => ({
+  id,
+  accounts,
+});
+const tokenConfig = (token: string) => ({ gateway: { auth: { token } } });
+function expectProjections(result: ReturnType<typeof redactConfigSnapshot>, expected: unknown) {
+  for (const projection of [
+    result.config,
+    result.parsed,
+    result.sourceConfig,
+    result.resolved,
+    result.runtimeConfig,
+  ]) {
+    expect(projection).toEqual(expected);
+  }
 }
 
 describe("redactConfigSnapshot", () => {
-  it("redacts top-level token fields", () => {
-    const snapshot = makeSnapshot({
-      gateway: { auth: { token: "my-super-secret-gateway-token-value" } },
-    });
-    const result = redactConfigSnapshot(snapshot);
+  it.each(["synthetic-inline-credential", 'synthetic-line-one\n"synthetic-line-two"'])(
+    "protects inline environment values in every public projection and restores them: %j",
+    (credential) => {
+      const hints = buildConfigSchemaCore().uiHints;
+      const vars = {
+        AZURE_OPENAI_KEY: credential,
+        DATABASE_URL: "postgres://example:synthetic@example.invalid/db",
+        REFERENCE: "${REDACTION_TEST_REFERENCE}",
+        EMPTY: "",
+      };
+      const config = { env: { vars } };
+      const redacted = {
+        env: {
+          vars: { ...vars, AZURE_OPENAI_KEY: REDACTED_SENTINEL, DATABASE_URL: REDACTED_SENTINEL },
+        },
+      };
+      const result = redactConfigSnapshot(makeSnapshot(config), hints);
+      expectProjections(result, redacted);
+      expect(result.raw).toBe(credential.includes("\n") ? null : JSON.stringify(redacted));
+      expect(restoreRedactedValues(result.config, config, hints)).toEqual(config);
+    },
+  );
+
+  it("redacts whole serviceAccount objects without schema hints", () => {
+    const serviceAccount = {
+      type: "service_account",
+      client_email: "bot@example.test",
+      private_key: "synthetic-private-key",
+    };
+    const config = { channels: { googlechat: { serviceAccount } } };
+    const result = redactConfigSnapshot(makeSnapshot(config));
     expect(result.config).toEqual({
-      gateway: { auth: { token: REDACTED_SENTINEL } },
+      channels: { googlechat: { serviceAccount: REDACTED_SENTINEL } },
     });
+    expect(restoreRedactedValues(result.config, config)).toEqual(config);
   });
 
-  it("redacts botToken in channel configs", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        telegram: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef" },
-        slack: { botToken: "fake-slack-bot-token-placeholder-value" },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, string>>;
-    expect(channels.telegram.botToken).toBe(REDACTED_SENTINEL);
-    expect(channels.slack.botToken).toBe(REDACTED_SENTINEL);
-  });
-
-  it("redacts apiKey in model providers", () => {
-    const snapshot = makeSnapshot({
-      models: {
-        providers: {
-          openai: { apiKey: "sk-proj-abcdef1234567890ghij", baseUrl: "https://api.openai.com" },
+  it("redacts every string in an apiKey object without schema hints", () => {
+    const config = apiKeyConfig(
+      { source: "env", provider: "default", id: "EXAMPLE_API_KEY" },
+      "example",
+    );
+    expect(redactConfigSnapshot(makeSnapshot(config)).config).toEqual(
+      apiKeyConfig(
+        {
+          source: REDACTED_SENTINEL,
+          provider: REDACTED_SENTINEL,
+          id: REDACTED_SENTINEL,
         },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const models = result.config.models as Record<string, Record<string, Record<string, string>>>;
-    expect(models.providers.openai.apiKey).toBe(REDACTED_SENTINEL);
-    expect(models.providers.openai.baseUrl).toBe("https://api.openai.com");
+        "example",
+      ),
+    );
   });
 
-  it("redacts password fields", () => {
-    const snapshot = makeSnapshot({
-      gateway: { auth: { password: "super-secret-password-value-here" } },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const gw = result.config.gateway as Record<string, Record<string, string>>;
-    expect(gw.auth.password).toBe(REDACTED_SENTINEL);
-  });
-
-  it("redacts appSecret fields", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        feishu: { appSecret: "feishu-app-secret-value-here-1234" },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, string>>;
-    expect(channels.feishu.appSecret).toBe(REDACTED_SENTINEL);
-  });
-
-  it("redacts signingSecret fields", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        slack: { signingSecret: "slack-signing-secret-value-1234" },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, string>>;
-    expect(channels.slack.signingSecret).toBe(REDACTED_SENTINEL);
-  });
-
-  it("redacts short secrets with same sentinel", () => {
-    const snapshot = makeSnapshot({
-      gateway: { auth: { token: "short" } },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const gw = result.config.gateway as Record<string, Record<string, string>>;
-    expect(gw.auth.token).toBe(REDACTED_SENTINEL);
-  });
-
-  it("preserves non-sensitive fields", () => {
-    const snapshot = makeSnapshot({
-      ui: { seamColor: "#0088cc" },
-      gateway: { port: 18789 },
-      models: { providers: { openai: { baseUrl: "https://api.openai.com" } } },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    expect(result.config).toEqual(snapshot.config);
-  });
-
-  it("does not redact maxTokens-style fields", () => {
-    const snapshot = makeSnapshot({
-      maxTokens: 16384,
-      models: {
-        providers: {
-          openai: {
-            models: [
-              {
-                id: "gpt-5",
-                maxTokens: 65536,
-                contextTokens: 200000,
-                maxTokensField: "max_completion_tokens",
-              },
-            ],
-            apiKey: "sk-proj-abcdef1234567890ghij",
-            accessToken: "access-token-value-1234567890",
-            maxTokens: 8192,
-            maxOutputTokens: 4096,
-            maxCompletionTokens: 2048,
-            contextTokens: 128000,
-            tokenCount: 500,
-            tokenLimit: 100000,
-            tokenBudget: 50000,
+  it("redacts and restores MCP headers while leaving blank and env-backed values editable", () => {
+    const hints = buildConfigSchemaCore().uiHints;
+    const editable = {
+      enabled: false,
+      url: "http://127.0.0.1:19999/mcp",
+      headers: { "X-Empty": "", "X-Blank": "   ", "X-Env": "${MCP_HEADER}" },
+    };
+    const protectedServer = {
+      ...editable,
+      headers: { Authorization: "synthetic-header-value", "X-Test": "ok" },
+    };
+    const config = { mcp: { servers: { editable, protected: protectedServer } } };
+    const result = redactConfigSnapshot(makeSnapshot(config), hints);
+    const expected = {
+      mcp: {
+        servers: {
+          editable,
+          protected: {
+            ...protectedServer,
+            headers: { Authorization: REDACTED_SENTINEL, "X-Test": REDACTED_SENTINEL },
           },
         },
       },
-      gateway: { auth: { token: "secret-gateway-token-value" } },
+    };
+    expectProjections(result, expected);
+    expect(result.raw).toBe(JSON.stringify(expected));
+    expect(restoreRedactedValues(result.config, config, hints)).toEqual(config);
+    const servers = expectDefined(result.config.mcp?.servers, "redacted MCP servers");
+    expect(
+      restoreRedactedValues(
+        { mcp: { servers: { renamed: servers.editable, protected: servers.protected } } },
+        config,
+        hints,
+      ),
+    ).toEqual({
+      mcp: { servers: { renamed: editable, protected: protectedServer } },
     });
-
-    const result = redactConfigSnapshot(snapshot);
-    expect((result.config as Record<string, unknown>).maxTokens).toBe(16384);
-    const models = result.config.models as Record<string, unknown>;
-    const providerList = ((
-      (models.providers as Record<string, unknown>).openai as Record<string, unknown>
-    ).models ?? []) as Array<Record<string, unknown>>;
-    expect(providerList[0]?.maxTokens).toBe(65536);
-    expect(providerList[0]?.contextTokens).toBe(200000);
-    expect(providerList[0]?.maxTokensField).toBe("max_completion_tokens");
-
-    const providers = (models.providers as Record<string, Record<string, unknown>>) ?? {};
-    expect(providers.openai.apiKey).toBe(REDACTED_SENTINEL);
-    expect(providers.openai.accessToken).toBe(REDACTED_SENTINEL);
-    expect(providers.openai.maxTokens).toBe(8192);
-    expect(providers.openai.maxOutputTokens).toBe(4096);
-    expect(providers.openai.maxCompletionTokens).toBe(2048);
-    expect(providers.openai.contextTokens).toBe(128000);
-    expect(providers.openai.tokenCount).toBe(500);
-    expect(providers.openai.tokenLimit).toBe(100000);
-    expect(providers.openai.tokenBudget).toBe(50000);
-
-    const gw = result.config.gateway as Record<string, Record<string, string>>;
-    expect(gw.auth.token).toBe(REDACTED_SENTINEL);
   });
 
-  it("does not redact passwordFile path fields", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        irc: {
-          passwordFile: "/etc/openclaw/irc-password.txt",
-          nickserv: {
-            passwordFile: "/etc/openclaw/nickserv-password.txt",
-            password: "super-secret-nickserv-password",
-          },
-        },
-      },
-    });
-
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, unknown>>;
-    const irc = channels.irc;
-    const nickserv = irc.nickserv as Record<string, unknown>;
-
-    expect(irc.passwordFile).toBe("/etc/openclaw/irc-password.txt");
-    expect(nickserv.passwordFile).toBe("/etc/openclaw/nickserv-password.txt");
-    expect(nickserv.password).toBe(REDACTED_SENTINEL);
+  it("keeps raw text when runtime materialization adds undefined safe-bin fields", () => {
+    const sourceConfig = { tools: { exec: { mode: "full" } } } satisfies OpenClawConfig;
+    const raw = JSON.stringify(sourceConfig);
+    const runtimeConfig = materializeRuntimeConfig(structuredClone(sourceConfig));
+    const snapshot = { ...makeSnapshot(sourceConfig, raw), config: runtimeConfig, runtimeConfig };
+    expect(runtimeConfig.tools?.exec).toHaveProperty("safeBinProfiles", undefined);
+    expect(redactConfigSnapshot(snapshot).raw).toBe(raw);
   });
 
-  it("preserves hash unchanged", () => {
-    const snapshot = makeSnapshot({ gateway: { auth: { token: "secret-token-value-here" } } });
-    const result = redactConfigSnapshot(snapshot);
-    expect(result.hash).toBe("abc123");
-  });
-
-  it("redacts secrets in raw field via text-based redaction", () => {
-    const config = { token: "abcdef1234567890ghij" };
-    const raw = '{ "token": "abcdef1234567890ghij" }';
-    const snapshot = makeSnapshot(config, raw);
-    const result = redactConfigSnapshot(snapshot);
-    expect(result.raw).not.toContain("abcdef1234567890ghij");
-    expect(result.raw).toContain(REDACTED_SENTINEL);
-  });
-
-  it("redacts parsed object as well", () => {
+  it("withholds overlapping raw replacements without corrupting SecretRef identity", () => {
     const config = {
-      channels: { discord: { token: "MTIzNDU2Nzg5MDEyMzQ1Njc4.GaBcDe.FgH" } },
+      gateway: { mode: "default", auth: { password: "default" } }, // pragma: allowlist secret
+      ...apiKeyConfig(secretRef),
     };
-    const snapshot = makeSnapshot(config);
-    const result = redactConfigSnapshot(snapshot);
-    const parsed = result.parsed as Record<string, Record<string, Record<string, string>>>;
-    expect(parsed.channels.discord.token).toBe(REDACTED_SENTINEL);
+    const result = redactConfigSnapshot(makeSnapshot(config), mainSchemaHints);
+    expect(result.raw).toBeNull();
+    expect(result.config).toEqual({
+      gateway: { mode: "default", auth: { password: REDACTED_SENTINEL } },
+      ...apiKeyConfig({ ...secretRef, id: REDACTED_SENTINEL }),
+    });
+    expect(restoreRedactedValues(result.config, config, mainSchemaHints)).toEqual(config);
   });
 
-  it("redacts resolved object as well", () => {
+  it("redacts projections independently without rewriting raw text with another projection's secrets", () => {
     const config = {
-      gateway: { auth: { token: "supersecrettoken123456" } },
+      gateway: { auth: { token: "synthetic-runtime-token" } },
+      meta: { lastTouchedVersion: "resolved-only-value migration-only-value" },
     };
-    const snapshot = makeSnapshot(config);
-    const result = redactConfigSnapshot(snapshot);
-    const resolved = result.resolved as Record<string, Record<string, Record<string, string>>>;
-    expect(resolved.gateway.auth.token).toBe(REDACTED_SENTINEL);
+    const result = redactConfigSnapshot({
+      ...makeSnapshot(config),
+      resolved: { ...config, gateway: { auth: { token: "resolved-only-value" } } },
+      sourceConfigBeforeMigrations: { gateway: { auth: { token: "migration-only-value" } } },
+    });
+    const expected = { ...config, gateway: { auth: { token: REDACTED_SENTINEL } } };
+    expectProjections(result, expected);
+    expect(result.sourceConfig).toBe(result.resolved);
+    expect(result.runtimeConfig).toBe(result.config);
+    expect(result).not.toHaveProperty("sourceConfigBeforeMigrations");
+    expect(result.raw).toBe(JSON.stringify(expected));
   });
 
-  it("handles null raw gracefully", () => {
-    const snapshot: ConfigFileSnapshot = {
-      path: "/test",
-      exists: false,
-      raw: null,
-      parsed: null,
-      resolved: {} as ConfigFileSnapshot["resolved"],
-      valid: false,
-      config: {} as ConfigFileSnapshot["config"],
-      issues: [],
-      warnings: [],
-      legacyIssues: [],
+  it("falls back to heuristic redaction under unmatched extension subtrees", () => {
+    const hints: ConfigUiHints = { "plugins.entries.proof.config": { label: "Proof" } };
+    const config = {
+      plugins: {
+        entries: { proof: { config: { apiToken: "synthetic-token", displayName: "Proof" } } },
+      },
     };
-    const result = redactConfigSnapshot(snapshot);
-    expect(result.raw).toBeNull();
-    expect(result.parsed).toBeNull();
-  });
-
-  it("withholds resolved config for invalid snapshots", () => {
-    const snapshot: ConfigFileSnapshot = {
-      path: "/test",
-      exists: true,
-      raw: '{ "gateway": { "auth": { "token": "leaky-secret" } } }',
-      parsed: { gateway: { auth: { token: "leaky-secret" } } },
-      resolved: { gateway: { auth: { token: "leaky-secret" } } } as ConfigFileSnapshot["resolved"],
-      valid: false,
-      config: {} as ConfigFileSnapshot["config"],
-      issues: [{ path: "", message: "invalid config" }],
-      warnings: [],
-      legacyIssues: [],
-    };
-    const result = redactConfigSnapshot(snapshot);
-    expect(result.raw).toBeNull();
-    expect(result.parsed).toBeNull();
-    expect(result.resolved).toEqual({});
-  });
-
-  it("handles deeply nested tokens in accounts", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        slack: {
-          accounts: {
-            workspace1: { botToken: "fake-workspace1-token-abcdefghij" },
-            workspace2: { appToken: "fake-workspace2-token-abcdefghij" },
-          },
-        },
+    const result = redactConfigSnapshot(makeSnapshot(config), hints);
+    expect(result.config).toEqual({
+      plugins: {
+        entries: { proof: { config: { apiToken: REDACTED_SENTINEL, displayName: "Proof" } } },
       },
     });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<
-      string,
-      Record<string, Record<string, Record<string, string>>>
-    >;
-    expect(channels.slack.accounts.workspace1.botToken).toBe(REDACTED_SENTINEL);
-    expect(channels.slack.accounts.workspace2.appToken).toBe(REDACTED_SENTINEL);
+    expect(restoreRedactedValues(result.config, config, hints)).toEqual(config);
   });
 
-  it("handles webhookSecret field", () => {
-    const snapshot = makeSnapshot({
-      channels: {
-        telegram: { webhookSecret: "telegram-webhook-secret-value-1234" },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, string>>;
-    expect(channels.telegram.webhookSecret).toBe(REDACTED_SENTINEL);
-  });
-
-  it("redacts env vars that look like secrets", () => {
-    const snapshot = makeSnapshot({
-      env: {
-        vars: {
-          OPENAI_API_KEY: "sk-proj-1234567890abcdefghij",
-          NODE_ENV: "production",
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const env = result.config.env as Record<string, Record<string, string>>;
-    // NODE_ENV is not sensitive, should be preserved
-    expect(env.vars.NODE_ENV).toBe("production");
-    expect(env.vars.OPENAI_API_KEY).toBe(REDACTED_SENTINEL);
-  });
-
-  it("does NOT redact numeric 'tokens' fields (token regex fix)", () => {
-    const snapshot = makeSnapshot({
-      memory: { tokens: 8192 },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const memory = result.config.memory as Record<string, number>;
-    expect(memory.tokens).toBe(8192);
-  });
-
-  it("does NOT redact 'softThresholdTokens' (token regex fix)", () => {
-    const snapshot = makeSnapshot({
-      compaction: { softThresholdTokens: 50000 },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    const compaction = config.compaction as Record<string, number>;
-    expect(compaction.softThresholdTokens).toBe(50000);
-  });
-
-  it("does NOT redact string 'tokens' field either", () => {
-    const snapshot = makeSnapshot({
-      memory: { tokens: "should-not-be-redacted" },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const memory = result.config.memory as Record<string, string>;
-    expect(memory.tokens).toBe("should-not-be-redacted");
-  });
-
-  it("still redacts 'token' (singular) fields", () => {
-    const snapshot = makeSnapshot({
-      channels: { slack: { token: "secret-slack-token-value-here" } },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const channels = result.config.channels as Record<string, Record<string, string>>;
-    expect(channels.slack.token).toBe(REDACTED_SENTINEL);
-  });
-
-  it("uses uiHints to determine sensitivity", () => {
-    const hints: ConfigUiHints = {
-      "custom.mySecret": { sensitive: true },
+  it.each<{ name: string; hints?: ConfigUiHints }>([
+    { name: "heuristic fallback" },
+    { name: "schema hints", hints: { "nested.token[]": { sensitive: true } } },
+  ])("round-trips mixed secret arrays with $name", ({ hints }) => {
+    const config = {
+      nested: { token: ["synthetic-secret", 42, null, "${TOKEN}", ""], harmless: ["visible"] },
     };
-    const snapshot = makeSnapshot({
-      custom: { mySecret: "this-is-a-custom-secret-value" },
+    const result = redactConfigSnapshot(makeSnapshot(config), hints);
+    expect(result.config).toEqual({
+      nested: { token: [REDACTED_SENTINEL, 42, null, "${TOKEN}", ""], harmless: ["visible"] },
     });
+    expect(restoreRedactedValues(result.config, config, hints)).toEqual(config);
+  });
+});
+
+describe("generated redaction hints", () => {
+  it("preserves account SecretRef identity via generated channel metadata hints", () => {
+    const hints = buildConfigSchemaCore().uiHints;
+    expect(hints["channels.matrix.accounts.*.password"]?.sensitive).toBe(true);
+    expect(hints["channels.matrix.accounts.*.accessToken"]?.sensitive).toBe(true);
+
+    const password = { source: "store", provider: "default", id: "MATRIX_WORK_PASSWORD" };
+    const snapshot = makeSnapshot({ channels: { matrix: { accounts: { work: { password } } } } });
+
     const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    const custom = config.custom as Record<string, string>;
-    const resolved = result.resolved as Record<string, Record<string, string>>;
-    expect(custom.mySecret).toBe(REDACTED_SENTINEL);
-    expect(resolved.custom.mySecret).toBe(REDACTED_SENTINEL);
+    expect(result.config).toHaveProperty("channels.matrix.accounts.work.password", {
+      source: "store",
+      provider: "default",
+      id: REDACTED_SENTINEL,
+    });
+
+    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
+    expect(restored.channels.matrix.accounts.work.password).toEqual(password);
   });
 
-  it("keeps regex fallback for extension keys not covered by uiHints", () => {
-    const hints: ConfigUiHints = {
-      "plugins.entries.voice-call.config": { label: "Voice Call Config" },
-      "channels.my-channel": { label: "My Channel" },
-    };
-    const snapshot = makeSnapshot({
+  it("normalizes authored URL tags and protects custom plugin endpoints", () => {
+    const hints = buildConfigSchemaCore({
+      plugins: [
+        {
+          id: "endpoint-proof",
+          configSchema: { type: "object", properties: { endpoint: { type: "string" } } },
+          configUiHints: { endpoint: { sensitive: false, tags: [" URL-SECRET "] } },
+        },
+      ],
+    }).uiHints;
+    const config = {
       plugins: {
         entries: {
-          "voice-call": {
+          "endpoint-proof": {
             config: {
-              apiToken: "voice-call-secret-token",
-              displayName: "Voice call extension",
+              endpoint: "https://proof-user:proof-password@example.test/v1?token=proof-token",
             },
           },
         },
       },
-      channels: {
-        "my-channel": {
-          accessToken: "my-channel-secret-token",
-          room: "general",
-        },
-      },
-    });
-
-    const redacted = redactConfigSnapshot(snapshot, hints);
-    const config = redacted.config as typeof snapshot.config;
-    expect(config.plugins.entries["voice-call"].config.apiToken).toBe(REDACTED_SENTINEL);
-    expect(config.plugins.entries["voice-call"].config.displayName).toBe("Voice call extension");
-    expect(config.channels["my-channel"].accessToken).toBe(REDACTED_SENTINEL);
-    expect(config.channels["my-channel"].room).toBe("general");
-
-    const restored = restoreRedactedValues(redacted.config, snapshot.config, hints);
-    expect(restored).toEqual(snapshot.config);
-  });
-
-  it("honors sensitive:false for extension keys even with regex fallback", () => {
-    const hints: ConfigUiHints = {
-      "plugins.entries.voice-call.config": { label: "Voice Call Config" },
-      "plugins.entries.voice-call.config.apiToken": { sensitive: false },
     };
-    const snapshot = makeSnapshot({
-      plugins: {
-        entries: {
-          "voice-call": {
-            config: {
-              apiToken: "not-secret-on-purpose",
-            },
-          },
-        },
-      },
-    });
-
-    const redacted = redactConfigSnapshot(snapshot, hints);
-    const config = redacted.config as typeof snapshot.config;
-    expect(config.plugins.entries["voice-call"].config.apiToken).toBe("not-secret-on-purpose");
+    const result = redactConfigSnapshot(makeSnapshot(config), hints);
+    expect(result.config.plugins?.entries?.["endpoint-proof"]?.config?.endpoint).toBe(
+      REDACTED_SENTINEL,
+    );
+    for (const secret of ["proof-user", "proof-password", "proof-token"]) {
+      expect(JSON.stringify(result)).not.toContain(secret);
+    }
+    expect(restoreRedactedValues(result.config, config, hints)).toEqual(config);
   });
+});
 
-  it("handles nested values properly (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      custom1: { anykey: { mySecret: "this-is-a-custom-secret-value" } },
-      custom2: [{ mySecret: "this-is-a-custom-secret-value" }],
-    });
+describe("replaceSensitiveValuesInRaw", () => {
+  it.each([
+    {
+      name: "preserves blank strings",
+      raw: '{ "token": "", "secret": "abc123", "other": "" }',
+      sensitiveValues: ["", "abc123"],
+      expected: `{ "token": "", "secret": "${REDACTED_SENTINEL}", "other": "" }`,
+    },
+    {
+      name: "replaces longest values first for overlapping matches",
+      raw: '{ "token": "abcd", "prefix": "ab" }',
+      sensitiveValues: ["ab", "abcd", "abcd"],
+      expected: `{ "token": "${REDACTED_SENTINEL}", "prefix": "${REDACTED_SENTINEL}" }`,
+    },
+  ])("$name", ({ raw, sensitiveValues, expected }) => {
+    expect(
+      replaceSensitiveValuesInRaw({ raw, sensitiveValues, redactedSentinel: REDACTED_SENTINEL }),
+    ).toBe(expected);
+  });
+});
+
+describe("redactConfigSnapshot", () => {
+  it.each([true, false])("omits private snapshot fields when valid=%s", (valid) => {
+    const token = "synthetic-canonical-token-canary";
+    const authoredToken = "synthetic-authored-token-canary";
+    const preMigrationToken = "synthetic-pre-migration-token-canary";
+    const snapshot = {
+      ...makeSnapshot({
+        ...tokenConfig(token),
+        plugins: { allow: ["demo"] },
+      }),
+      valid,
+      authoredConfig: tokenConfig(authoredToken),
+      sourceConfigBeforeMigrations: makeSnapshot(tokenConfig(preMigrationToken)).sourceConfig,
+      pluginMetadataSnapshot: {
+        manifestRegistry: { plugins: [{ rootDir: "/private/plugin/root" }] },
+      },
+    };
+    const original = structuredClone(snapshot);
+
     const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom1.anykey.mySecret).toBe(REDACTED_SENTINEL);
-    expect(config.custom2[0].mySecret).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.custom1.anykey.mySecret).toBe("this-is-a-custom-secret-value");
-    expect(restored.custom2[0].mySecret).toBe("this-is-a-custom-secret-value");
-  });
+    const serialized = JSON.stringify(result);
 
-  it("handles nested values properly with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "custom1.*.mySecret": { sensitive: true },
-      "custom2[].mySecret": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      custom1: { anykey: { mySecret: "this-is-a-custom-secret-value" } },
-      custom2: [{ mySecret: "this-is-a-custom-secret-value" }],
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom1.anykey.mySecret).toBe(REDACTED_SENTINEL);
-    expect(config.custom2[0].mySecret).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.custom1.anykey.mySecret).toBe("this-is-a-custom-secret-value");
-    expect(restored.custom2[0].mySecret).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles records that are directly sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      custom: { token: "this-is-a-custom-secret-value", mySecret: "this-is-a-custom-secret-value" },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom.token).toBe(REDACTED_SENTINEL);
-    expect(config.custom.mySecret).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.custom.token).toBe("this-is-a-custom-secret-value");
-    expect(restored.custom.mySecret).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles records that are directly sensitive with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "custom.*": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      custom: {
-        anykey: "this-is-a-custom-secret-value",
-        mySecret: "this-is-a-custom-secret-value",
-      },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom.anykey).toBe(REDACTED_SENTINEL);
-    expect(config.custom.mySecret).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.custom.anykey).toBe("this-is-a-custom-secret-value");
-    expect(restored.custom.mySecret).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles arrays that are directly sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      token: ["this-is-a-custom-secret-value", "this-is-a-custom-secret-value"],
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.token[0]).toBe(REDACTED_SENTINEL);
-    expect(config.token[1]).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.token[0]).toBe("this-is-a-custom-secret-value");
-    expect(restored.token[1]).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles arrays that are directly sensitive with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "custom[]": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      custom: ["this-is-a-custom-secret-value", "this-is-a-custom-secret-value"],
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom[0]).toBe(REDACTED_SENTINEL);
-    expect(config.custom[1]).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.custom[0]).toBe("this-is-a-custom-secret-value");
-    expect(restored.custom[1]).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles arrays that are not sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      harmless: ["this-is-a-custom-harmless-value", "this-is-a-custom-secret-looking-value"],
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.harmless[0]).toBe("this-is-a-custom-harmless-value");
-    expect(config.harmless[1]).toBe("this-is-a-custom-secret-looking-value");
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.harmless[0]).toBe("this-is-a-custom-harmless-value");
-    expect(restored.harmless[1]).toBe("this-is-a-custom-secret-looking-value");
-  });
-
-  it("handles arrays that are not sensitive with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "custom[]": { sensitive: false },
-    };
-    const snapshot = makeSnapshot({
-      custom: ["this-is-a-custom-harmless-value", "this-is-a-custom-secret-value"],
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.custom[0]).toBe("this-is-a-custom-harmless-value");
-    expect(config.custom[1]).toBe("this-is-a-custom-secret-value");
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.custom[0]).toBe("this-is-a-custom-harmless-value");
-    expect(restored.custom[1]).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles deep arrays that are directly sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      nested: {
-        level: {
-          token: ["this-is-a-custom-secret-value", "this-is-a-custom-secret-value"],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.level.token[0]).toBe(REDACTED_SENTINEL);
-    expect(config.nested.level.token[1]).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.nested.level.token[0]).toBe("this-is-a-custom-secret-value");
-    expect(restored.nested.level.token[1]).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles deep arrays that are directly sensitive with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "nested.level.custom[]": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      nested: {
-        level: {
-          custom: ["this-is-a-custom-secret-value", "this-is-a-custom-secret-value"],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.level.custom[0]).toBe(REDACTED_SENTINEL);
-    expect(config.nested.level.custom[1]).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.nested.level.custom[0]).toBe("this-is-a-custom-secret-value");
-    expect(restored.nested.level.custom[1]).toBe("this-is-a-custom-secret-value");
-  });
-
-  it("handles deep non-string arrays that are directly sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      nested: {
-        level: {
-          token: [42, 815],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.level.token[0]).toBe(42);
-    expect(config.nested.level.token[1]).toBe(815);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.nested.level.token[0]).toBe(42);
-    expect(restored.nested.level.token[1]).toBe(815);
-  });
-
-  it("handles deep non-string arrays that are directly sensitive with hints (roundtrip)", () => {
-    const hints: ConfigUiHints = {
-      "nested.level.custom[]": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      nested: {
-        level: {
-          custom: [42, 815],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.level.custom[0]).toBe(42);
-    expect(config.nested.level.custom[1]).toBe(815);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.nested.level.custom[0]).toBe(42);
-    expect(restored.nested.level.custom[1]).toBe(815);
-  });
-
-  it("handles deep arrays that are upstream sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      nested: {
-        password: {
-          harmless: ["value", "value"],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.password.harmless[0]).toBe(REDACTED_SENTINEL);
-    expect(config.nested.password.harmless[1]).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.nested.password.harmless[0]).toBe("value");
-    expect(restored.nested.password.harmless[1]).toBe("value");
-  });
-
-  it("handles deep arrays that are not sensitive (roundtrip)", () => {
-    const snapshot = makeSnapshot({
-      nested: {
-        level: {
-          harmless: ["value", "value"],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot);
-    const config = result.config as typeof snapshot.config;
-    expect(config.nested.level.harmless[0]).toBe("value");
-    expect(config.nested.level.harmless[1]).toBe("value");
-    const restored = restoreRedactedValues(result.config, snapshot.config);
-    expect(restored.nested.level.harmless[0]).toBe("value");
-    expect(restored.nested.level.harmless[1]).toBe("value");
-  });
-
-  it("respects sensitive:false in uiHints even for regex-matching paths", () => {
-    const hints: ConfigUiHints = {
-      "gateway.auth.token": { sensitive: false },
-    };
-    const snapshot = makeSnapshot({
-      gateway: { auth: { token: "not-actually-secret-value" } },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const gw = result.config.gateway as Record<string, Record<string, string>>;
-    const resolved = result.resolved as Record<string, Record<string, Record<string, string>>>;
-    expect(gw.auth.token).toBe("not-actually-secret-value");
-    expect(resolved.gateway.auth.token).toBe("not-actually-secret-value");
-  });
-
-  it("does not redact paths absent from uiHints (schema is single source of truth)", () => {
-    const hints: ConfigUiHints = {
-      "some.other.path": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      gateway: { auth: { password: "not-in-hints-value" } },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const gw = result.config.gateway as Record<string, Record<string, string>>;
-    const resolved = result.resolved as Record<string, Record<string, Record<string, string>>>;
-    expect(gw.auth.password).toBe("not-in-hints-value");
-    expect(resolved.gateway.auth.password).toBe("not-in-hints-value");
-  });
-
-  it("uses wildcard hints for array items", () => {
-    const hints: ConfigUiHints = {
-      "channels.slack.accounts[].botToken": { sensitive: true },
-    };
-    const snapshot = makeSnapshot({
-      channels: {
-        slack: {
-          accounts: [
-            { botToken: "first-account-token-value-here" },
-            { botToken: "second-account-token-value-here" },
-          ],
-        },
-      },
-    });
-    const result = redactConfigSnapshot(snapshot, hints);
-    const channels = result.config.channels as Record<
-      string,
-      Record<string, Array<Record<string, string>>>
-    >;
-    expect(channels.slack.accounts[0].botToken).toBe(REDACTED_SENTINEL);
-    expect(channels.slack.accounts[1].botToken).toBe(REDACTED_SENTINEL);
+    for (const secret of [preMigrationToken, authoredToken, token, "/private/plugin/root"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    for (const key of [
+      "sourceConfigBeforeMigrations",
+      "authoredConfig",
+      "pluginMetadataSnapshot",
+    ]) {
+      expect(key in result).toBe(false);
+    }
+    expect(result).toMatchObject({ path: snapshot.path, hash: "abc123", exists: true, valid });
+    const expectedConfig = valid
+      ? { gateway: { auth: { token: REDACTED_SENTINEL } }, plugins: { allow: ["demo"] } }
+      : {};
+    for (const projection of [
+      result.config,
+      result.sourceConfig,
+      result.resolved,
+      result.runtimeConfig,
+    ]) {
+      expect(projection).toEqual(expectedConfig);
+    }
+    expect(result.sourceConfig).toBe(result.resolved);
+    expect(result.runtimeConfig).toBe(result.config);
+    if (!valid) {
+      expect(result.raw).toBeNull();
+      expect(result.parsed).toBeNull();
+    }
+    expect(snapshot).toEqual(original);
   });
 });
 
 describe("restoreRedactedValues", () => {
-  it("restores sentinel values from original config", () => {
-    const incoming = {
-      gateway: { auth: { token: REDACTED_SENTINEL } },
-    };
-    const original = {
-      gateway: { auth: { token: "real-secret-token-value" } },
-    };
-    const result = restoreRedactedValues(incoming, original) as typeof incoming;
-    expect(result.gateway.auth.token).toBe("real-secret-token-value");
+  it("warns when a write restores a truncated array", async () => {
+    const incoming = { plugins: { allow: ["source"] } };
+    const original = { plugins: { allow: ["source", "second"] } };
+    const warnLogs = createWarnLogCapture("openclaw-config-redaction-array-test");
+    try {
+      expect(restoreRedactedValues(incoming, original)).toEqual(incoming);
+      expect(await warnLogs.findText("Redacted config array key plugins.allow[]")).toContain(
+        "has been truncated",
+      );
+    } finally {
+      warnLogs.cleanup();
+    }
   });
 
-  it("preserves explicitly changed sensitive values", () => {
-    const incoming = {
-      gateway: { auth: { token: "new-token-value-from-user" } },
-    };
-    const original = {
-      gateway: { auth: { token: "old-token-value" } },
-    };
-    const result = restoreRedactedValues(incoming, original) as typeof incoming;
-    expect(result.gateway.auth.token).toBe("new-token-value-from-user");
+  it("rejects inherited constructor values when the original key is missing", () => {
+    const hints = { constructor: { sensitive: true } };
+    expect(restoreRedactedValues_orig({ constructor: REDACTED_SENTINEL }, {}, hints).ok).toBe(
+      false,
+    );
   });
 
-  it("preserves non-sensitive fields unchanged", () => {
-    const incoming = {
-      ui: { seamColor: "#ff0000" },
-      gateway: { port: 9999, auth: { token: REDACTED_SENTINEL } },
-    };
-    const original = {
-      ui: { seamColor: "#0088cc" },
-      gateway: { port: 18789, auth: { token: "real-secret" } },
-    };
-    const result = restoreRedactedValues(incoming, original) as typeof incoming;
-    expect(result.ui.seamColor).toBe("#ff0000");
-    expect(result.gateway.port).toBe(9999);
-    expect(result.gateway.auth.token).toBe("real-secret");
-  });
-
-  it("handles deeply nested sentinel restoration", () => {
-    const incoming = {
-      channels: {
-        slack: {
-          accounts: {
-            ws1: { botToken: REDACTED_SENTINEL },
-            ws2: { botToken: "user-typed-new-token-value" },
-          },
-        },
-      },
-    };
-    const original = {
-      channels: {
-        slack: {
-          accounts: {
-            ws1: { botToken: "original-ws1-token-value" },
-            ws2: { botToken: "original-ws2-token-value" },
-          },
-        },
-      },
-    };
-    const result = restoreRedactedValues(incoming, original) as typeof incoming;
-    expect(result.channels.slack.accounts.ws1.botToken).toBe("original-ws1-token-value");
-    expect(result.channels.slack.accounts.ws2.botToken).toBe("user-typed-new-token-value");
-  });
-
-  it("handles missing original gracefully", () => {
-    const incoming = {
-      channels: { newChannel: { token: REDACTED_SENTINEL } },
-    };
-    const original = {};
-    expect(restoreRedactedValues_orig(incoming, original).ok).toBe(false);
-  });
-
-  it("handles null and undefined inputs", () => {
-    expect(restoreRedactedValues_orig(null, { token: "x" }).ok).toBe(false);
-    expect(restoreRedactedValues_orig(undefined, { token: "x" }).ok).toBe(false);
-  });
-
-  it("round-trips config through redact → restore", () => {
-    const originalConfig = {
-      gateway: { auth: { token: "gateway-auth-secret-token-value" }, port: 18789 },
-      channels: {
-        slack: { botToken: "fake-slack-token-placeholder-value" },
-        telegram: {
-          botToken: "fake-telegram-token-placeholder-value",
-          webhookSecret: "fake-tg-secret-placeholder-value",
-        },
-      },
-      models: {
-        providers: {
-          openai: {
-            apiKey: "sk-proj-fake-openai-api-key-value",
-            baseUrl: "https://api.openai.com",
-          },
-        },
-      },
-      ui: { seamColor: "#0088cc" },
-    };
-    const snapshot = makeSnapshot(originalConfig);
-
-    // Redact (simulates config.get response)
-    const redacted = redactConfigSnapshot(snapshot);
-
-    // Restore (simulates config.set before write)
-    const restored = restoreRedactedValues(redacted.config, snapshot.config);
-
-    expect(restored).toEqual(originalConfig);
-  });
-
-  it("round-trips with uiHints for custom sensitive fields", () => {
-    const hints: ConfigUiHints = {
-      "custom.myApiKey": { sensitive: true },
-      "custom.displayName": { sensitive: false },
-    };
-    const originalConfig = {
-      custom: { myApiKey: "secret-custom-api-key-value", displayName: "My Bot" },
-    };
-    const snapshot = makeSnapshot(originalConfig);
-    const redacted = redactConfigSnapshot(snapshot, hints);
-    const custom = (redacted.config as typeof originalConfig).custom as Record<string, string>;
-    expect(custom.myApiKey).toBe(REDACTED_SENTINEL);
-    expect(custom.displayName).toBe("My Bot");
-
-    const restored = restoreRedactedValues(
-      redacted.config,
-      snapshot.config,
-      hints,
-    ) as typeof originalConfig;
-    expect(restored).toEqual(originalConfig);
-  });
-
-  it("restores with uiHints respecting sensitive:false override", () => {
-    const hints: ConfigUiHints = {
-      "gateway.auth.token": { sensitive: false },
-    };
-    const incoming = {
-      gateway: { auth: { token: REDACTED_SENTINEL } },
-    };
-    const original = {
-      gateway: { auth: { token: "real-secret" } },
-    };
-    // With sensitive:false, the sentinel is NOT on a sensitive path,
-    // so restore should NOT replace it (it's treated as a literal value)
-    const result = restoreRedactedValues(incoming, original, hints) as typeof incoming;
-    expect(result.gateway.auth.token).toBe(REDACTED_SENTINEL);
-  });
-
-  it("restores array items using wildcard uiHints", () => {
-    const hints: ConfigUiHints = {
-      "channels.slack.accounts[].botToken": { sensitive: true },
-    };
-    const incoming = {
-      channels: {
-        slack: {
-          accounts: [
-            { botToken: REDACTED_SENTINEL },
-            { botToken: "user-provided-new-token-value" },
-          ],
-        },
-      },
-    };
-    const original = {
-      channels: {
-        slack: {
-          accounts: [
-            { botToken: "original-token-first-account" },
-            { botToken: "original-token-second-account" },
-          ],
-        },
-      },
-    };
-    const result = restoreRedactedValues(incoming, original, hints) as typeof incoming;
-    expect(result.channels.slack.accounts[0].botToken).toBe("original-token-first-account");
-    expect(result.channels.slack.accounts[1].botToken).toBe("user-provided-new-token-value");
-  });
-});
-
-describe("realredactConfigSnapshot_real", () => {
-  it("main schema redact works (samples)", () => {
-    const schema = OpenClawSchema.toJSONSchema({
-      target: "draft-07",
-      unrepresentable: "any",
+  it("rejects invalid restore inputs", () => {
+    for (const input of [null, undefined, "token-value"]) {
+      const result = restoreRedactedValues_orig(input, { token: "x" });
+      expect(result.ok).toBe(false);
+    }
+    expect(restoreRedactedValues_orig("token-value", { token: "x" })).toEqual({
+      ok: false,
+      error: "input not an object",
     });
-    schema.title = "OpenClawConfig";
-    const hints = mapSensitivePaths(OpenClawSchema, "", {});
+  });
 
-    const snapshot = makeSnapshot({
-      agents: {
-        defaults: {
-          memorySearch: {
-            remote: {
-              apiKey: "1234",
-            },
-          },
-        },
-        list: [
-          {
-            memorySearch: {
-              remote: {
-                apiKey: "6789",
-              },
-            },
-          },
+  it("rejects sentinel literals even when uiHints mark the path non-sensitive", () => {
+    const hints: ConfigUiHints = { "gateway.auth.token": { sensitive: false } };
+    const incoming = tokenConfig(REDACTED_SENTINEL);
+    const original = tokenConfig("real-secret");
+    const result = restoreRedactedValues_orig(incoming, original, hints);
+    expect(result.ok).toBe(false);
+    expect(result.humanReadableMessage).toContain("Reserved redaction sentinel");
+  });
+
+  describe("stable array identities", () => {
+    const hints = { "accounts[].token": { sensitive: true } };
+    it.each([
+      {
+        name: "a unique owner after ambiguous siblings are deleted",
+        previous: [
+          secretAccount("duplicate", "first-duplicate"),
+          secretAccount("duplicate", "second-duplicate"),
+          secretAccount("bravo"),
         ],
+        incoming: [account("bravo")],
+        expected: [secretAccount("bravo")],
       },
+      {
+        name: "prototype-shaped identities without inherited-key collisions",
+        previous: [secretAccount("__proto__", "prototype"), secretAccount("constructor")],
+        incoming: [account("constructor"), account("__proto__")],
+        expected: [secretAccount("constructor"), secretAccount("__proto__", "prototype")],
+      },
+      {
+        name: "escaped environment identities positionally after runtime substitution",
+        previous: [secretAccount("${ACCOUNT_ID}", "literal"), secretAccount("bravo")],
+        incoming: [account("$${ACCOUNT_ID}"), account("bravo")],
+        expected: [secretAccount("$${ACCOUNT_ID}", "literal"), secretAccount("bravo")],
+      },
+    ])("restores $name", ({ previous, incoming, expected }) => {
+      expect(
+        restoreRedactedValues({ accounts: incoming }, { accounts: previous }, hints).accounts,
+      ).toEqual(expected);
     });
 
-    const result = redactConfigSnapshot(snapshot, hints);
-    const config = result.config as typeof snapshot.config;
-    expect(config.agents.defaults.memorySearch.remote.apiKey).toBe(REDACTED_SENTINEL);
-    expect(config.agents.list[0].memorySearch.remote.apiKey).toBe(REDACTED_SENTINEL);
-    const restored = restoreRedactedValues(result.config, snapshot.config, hints);
-    expect(restored.agents.defaults.memorySearch.remote.apiKey).toBe("1234");
-    expect(restored.agents.list[0].memorySearch.remote.apiKey).toBe("6789");
+    it.each([
+      {
+        name: "a new identity borrowing its position",
+        previous: [secretAccount("alpha"), secretAccount("bravo"), secretAccount("charlie")],
+        incoming: [account("new-owner")],
+        secret: "synthetic-alpha-token",
+      },
+      {
+        name: "an unidentified entry moving onto an identified owner's position",
+        previous: [{ token: "synthetic-unidentified-token" }, secretAccount("bravo")],
+        incoming: [account("bravo"), { token: REDACTED_SENTINEL }],
+        secret: "synthetic-bravo-token",
+      },
+    ])("rejects $name", ({ previous, incoming, secret }) => {
+      const result = restoreRedactedValues_orig(
+        { accounts: incoming },
+        { accounts: previous },
+        hints,
+      );
+      expect(result.ok).toBe(false);
+      expect(result.humanReadableMessage).not.toContain(secret);
+    });
+
+    it("keeps positional restoration when original identities are duplicated", () => {
+      const identities = [{ id: "duplicate" }, { id: "duplicate" }];
+      const restored = restoreRedactedValues(
+        { accounts: identities.map(({ id }) => account(id)) },
+        {
+          accounts: identities.map(({ id }, index) => account(id, `synthetic-${index}-token`)),
+        },
+        hints,
+      );
+
+      expect(restored.accounts.map((entry) => entry.token)).toEqual([
+        "synthetic-0-token",
+        "synthetic-1-token",
+      ]);
+    });
+  });
+
+  it("matches stable identities independently at each nested array boundary", () => {
+    const hints: ConfigUiHints = { "providers[].accounts[].token": { sensitive: true } };
+    const original = {
+      providers: [
+        providerAccounts("provider-alpha", secretAccount("account-one", "alpha-one")),
+        providerAccounts(
+          "provider-bravo",
+          secretAccount("account-one", "bravo-one"),
+          secretAccount("account-two", "bravo-two"),
+        ),
+      ],
+    };
+    const incoming = {
+      providers: [
+        providerAccounts("provider-bravo", account("account-two"), account("account-one")),
+      ],
+    };
+
+    const restored = restoreRedactedValues(incoming, original, hints);
+
+    expect(restored.providers).toEqual([
+      providerAccounts(
+        "provider-bravo",
+        secretAccount("account-two", "bravo-two"),
+        secretAccount("account-one", "bravo-one"),
+      ),
+    ]);
+  });
+
+  it("rejects SecretRef source/provider changes when id is still redacted", () => {
+    const incoming = apiKeyConfig({ source: "file", provider: "vault", id: REDACTED_SENTINEL });
+    const original = apiKeyConfig(secretRef);
+    const result = restoreRedactedValues_orig(incoming, original, mainSchemaHints);
+    expect(result.ok).toBe(false);
+    expect(result.humanReadableMessage).toContain("changed source/provider");
+  });
+
+  it("reports a provider-focused error when original SecretRefs lack provider", () => {
+    const incoming = apiKeyConfig({ source: "env", id: REDACTED_SENTINEL });
+    const original = apiKeyConfig({ source: "env", id: "OPENAI_API_KEY" });
+    const result = restoreRedactedValues_orig(incoming, original, mainSchemaHints);
+    expect(result.ok).toBe(false);
+    expect(result.humanReadableMessage).toContain("requires a provider field");
   });
 });

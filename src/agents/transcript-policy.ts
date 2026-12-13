@@ -1,123 +1,131 @@
-import { normalizeProviderId } from "./model-selection.js";
-import { isAntigravityClaude, isGoogleModelApi } from "./pi-embedded-helpers/google.js";
-import type { ToolCallIdMode } from "./tool-call-id.js";
+import { requiresReasoningContentReplay } from "@openclaw/ai/internal/openai-completions-compat";
+import { isOpenAIResponsesApi } from "@openclaw/ai/internal/openai-responses-payload-policy";
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ProviderRuntimePluginHandle } from "../plugins/provider-hook-runtime.js";
+import { resolveProviderRuntimePlugin } from "../plugins/provider-hook-runtime.js";
+import { buildAnthropicReplayPolicyForModel } from "../plugins/provider-replay-helpers.js";
+import type { ProviderRuntimeModel } from "../plugins/provider-runtime-model.types.js";
+import type { ProviderReplayPolicy } from "../plugins/types.js";
+import { isAnthropicApi } from "./embedded-agent-helpers/anthropic-api.js";
+import { isGoogleModelApi } from "./embedded-agent-helpers/google.js";
+import type { TranscriptPolicy } from "./transcript-policy.types.js";
 
-export type TranscriptSanitizeMode = "full" | "images-only";
-
-export type TranscriptPolicy = {
-  sanitizeMode: TranscriptSanitizeMode;
-  sanitizeToolCallIds: boolean;
-  toolCallIdMode?: ToolCallIdMode;
-  repairToolUseResultPairing: boolean;
-  preserveSignatures: boolean;
-  sanitizeThoughtSignatures?: {
-    allowBase64Only?: boolean;
-    includeCamelCase?: boolean;
-  };
-  normalizeAntigravityThinkingBlocks: boolean;
-  applyGoogleTurnOrdering: boolean;
-  validateGeminiTurns: boolean;
-  validateAnthropicTurns: boolean;
-  allowSyntheticToolResults: boolean;
+const DEFAULT_TRANSCRIPT_POLICY: TranscriptPolicy = {
+  sanitizeMode: "images-only",
+  sanitizeToolCallIds: false,
+  toolCallIdMode: undefined,
+  duplicateToolCallIdStyle: undefined,
+  preserveNativeAnthropicToolUseIds: false,
+  repairToolUseResultPairing: true,
+  preserveSignatures: false,
+  preserveSignedThinkingBeforeCompaction: false,
+  sanitizeThoughtSignatures: undefined,
+  dropThinkingBlocks: false,
+  dropReasoningFromHistory: false,
+  applyGoogleTurnOrdering: false,
+  validateGeminiTurns: false,
+  validateAnthropicTurns: false,
+  allowSyntheticToolResults: false,
 };
 
-const MISTRAL_MODEL_HINTS = [
-  "mistral",
-  "mixtral",
-  "codestral",
-  "pixtral",
-  "devstral",
-  "ministral",
-  "mistralai",
-];
-const OPENAI_MODEL_APIS = new Set([
-  "openai",
-  "openai-completions",
-  "openai-responses",
-  "openai-codex-responses",
-]);
-const OPENAI_PROVIDERS = new Set(["openai", "openai-codex"]);
-
-function isOpenAiApi(modelApi?: string | null): boolean {
-  if (!modelApi) {
-    return false;
-  }
-  return OPENAI_MODEL_APIS.has(modelApi);
+function modelDisablesReasoningEffort(model?: ProviderRuntimeModel): boolean {
+  const compat = model?.compat as { supportsReasoningEffort?: boolean } | undefined;
+  return compat?.supportsReasoningEffort === false;
 }
 
-function isOpenAiProvider(provider?: string | null): boolean {
-  if (!provider) {
-    return false;
+function buildUnownedProviderTransportReplayFallback(
+  params: {
+    modelApi?: string | null;
+    modelId?: string | null;
+    model?: ProviderRuntimeModel;
+  },
+  isStrictOpenAiCompatible: boolean,
+): ProviderReplayPolicy | undefined {
+  const isGoogle = isGoogleModelApi(params.modelApi);
+  if (isAnthropicApi(params.modelApi)) {
+    return {
+      ...buildAnthropicReplayPolicyForModel(params.modelId ?? undefined, params.model),
+      ...(modelDisablesReasoningEffort(params.model) ? { dropThinkingBlocks: true } : {}),
+    };
   }
-  return OPENAI_PROVIDERS.has(normalizeProviderId(provider));
-}
+  const isOpenAiResponses = isOpenAIResponsesApi(params.modelApi);
+  const requiresOpenAiCompatibleToolIdSanitization = isStrictOpenAiCompatible || isOpenAiResponses;
 
-function isAnthropicApi(modelApi?: string | null, provider?: string | null): boolean {
-  if (modelApi === "anthropic-messages") {
-    return true;
+  if (!isGoogle && !requiresOpenAiCompatibleToolIdSanitization) {
+    return undefined;
   }
-  const normalized = normalizeProviderId(provider ?? "");
-  // MiniMax now uses openai-completions API, not anthropic-messages
-  return normalized === "anthropic";
-}
 
-function isMistralModel(params: { provider?: string | null; modelId?: string | null }): boolean {
-  const provider = normalizeProviderId(params.provider ?? "");
-  if (provider === "mistral") {
-    return true;
-  }
-  const modelId = (params.modelId ?? "").toLowerCase();
-  if (!modelId) {
-    return false;
-  }
-  return MISTRAL_MODEL_HINTS.some((hint) => modelId.includes(hint));
+  const modelId = normalizeLowercaseStringOrEmpty(params.modelId);
+  const isClaudeOpenAiResponses =
+    isOpenAiResponses && /(?:^|[./:_-])claude(?:$|[./:_-])/.test(modelId);
+  return {
+    sanitizeMode: isGoogle ? "full" : undefined,
+    preserveSignedThinkingBeforeCompaction: isGoogle ? true : undefined,
+    sanitizeToolCallIds: true,
+    toolCallIdMode: "strict",
+    sanitizeThoughtSignatures: isGoogle
+      ? {
+          allowBase64Only: true,
+          includeCamelCase: true,
+        }
+      : undefined,
+    dropReasoningFromHistory: isStrictOpenAiCompatible
+      ? params.model?.reasoning !== true && !requiresReasoningContentReplay(params.modelId)
+      : undefined,
+    applyAssistantFirstOrderingFix: isGoogle || isStrictOpenAiCompatible ? true : undefined,
+    validateGeminiTurns: isGoogle || isStrictOpenAiCompatible ? true : undefined,
+    validateAnthropicTurns: isStrictOpenAiCompatible || isClaudeOpenAiResponses ? true : undefined,
+    allowSyntheticToolResults: isGoogle || isOpenAiResponses ? true : undefined,
+  };
 }
 
 export function resolveTranscriptPolicy(params: {
   modelApi?: string | null;
   provider?: string | null;
   modelId?: string | null;
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  env?: NodeJS.ProcessEnv;
+  model?: ProviderRuntimeModel;
+  runtimeHandle?: ProviderRuntimePluginHandle;
 }): TranscriptPolicy {
   const provider = normalizeProviderId(params.provider ?? "");
-  const modelId = params.modelId ?? "";
-  const isGoogle = isGoogleModelApi(params.modelApi);
-  const isAnthropic = isAnthropicApi(params.modelApi, provider);
-  const isOpenAi = isOpenAiProvider(provider) || (!provider && isOpenAiApi(params.modelApi));
-  const isMistral = isMistralModel({ provider, modelId });
-  const isOpenRouterGemini =
-    (provider === "openrouter" || provider === "opencode") &&
-    modelId.toLowerCase().includes("gemini");
-  const isAntigravityClaudeModel = isAntigravityClaude({
-    api: params.modelApi,
+  const runtimePlugin =
+    params.runtimeHandle?.plugin ??
+    (provider
+      ? resolveProviderRuntimePlugin({
+          provider,
+          modelId: params.modelId,
+          config: params.config,
+          workspaceDir: params.workspaceDir,
+          env: params.env,
+        })
+      : undefined);
+  const context = {
+    config: params.config,
+    workspaceDir: params.workspaceDir,
+    env: params.env,
     provider,
-    modelId,
-  });
-
-  const needsNonImageSanitize = isGoogle || isAnthropic || isMistral || isOpenRouterGemini;
-
-  const sanitizeToolCallIds = isGoogle || isMistral || isAnthropic;
-  const toolCallIdMode: ToolCallIdMode | undefined = isMistral
-    ? "strict9"
-    : sanitizeToolCallIds
-      ? "strict"
-      : undefined;
-  const repairToolUseResultPairing = isGoogle || isAnthropic;
-  const sanitizeThoughtSignatures = isOpenRouterGemini
-    ? { allowBase64Only: true, includeCamelCase: true }
-    : undefined;
-  const normalizeAntigravityThinkingBlocks = isAntigravityClaudeModel;
-
-  return {
-    sanitizeMode: isOpenAi ? "images-only" : needsNonImageSanitize ? "full" : "images-only",
-    sanitizeToolCallIds: !isOpenAi && sanitizeToolCallIds,
-    toolCallIdMode,
-    repairToolUseResultPairing: !isOpenAi && repairToolUseResultPairing,
-    preserveSignatures: isAntigravityClaudeModel,
-    sanitizeThoughtSignatures: isOpenAi ? undefined : sanitizeThoughtSignatures,
-    normalizeAntigravityThinkingBlocks,
-    applyGoogleTurnOrdering: !isOpenAi && isGoogle,
-    validateGeminiTurns: !isOpenAi && isGoogle,
-    validateAnthropicTurns: !isOpenAi && isAnthropic,
-    allowSyntheticToolResults: !isOpenAi && (isGoogle || isAnthropic),
+    modelId: params.modelId ?? "",
+    modelApi: params.modelApi,
+    model: params.model,
   };
+
+  const buildReplayPolicy = runtimePlugin?.buildReplayPolicy;
+  const isChatCompletions = params.modelApi === "openai-completions";
+  const replayPolicy = buildReplayPolicy
+    ? (buildReplayPolicy(context) ?? undefined)
+    : buildUnownedProviderTransportReplayFallback(context, isChatCompletions);
+  const policy = { ...DEFAULT_TRANSCRIPT_POLICY };
+  for (const [key, value] of Object.entries(replayPolicy ?? {})) {
+    if (value != null && key !== "appendOnlyRuntimeContext" && key !== "inHistorySystemUpdates") {
+      Object.assign(policy, {
+        [key === "applyAssistantFirstOrderingFix" ? "applyGoogleTurnOrdering" : key]: value,
+      });
+    }
+  }
+  policy.supportsTurnInstructionReferences ||= isChatCompletions;
+  return policy;
 }

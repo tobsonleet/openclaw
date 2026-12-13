@@ -1,7 +1,10 @@
-import type { GroupPolicy } from "./types.base.js";
+import type { ContextVisibilityMode, GroupPolicy } from "./types.base.js";
+import type { ChannelBotLoopProtectionConfig } from "./types.bot-loop-protection.js";
+import type { ChannelHeartbeatVisibilityConfig } from "./types.channel-health.js";
 import type { DiscordConfig } from "./types.discord.js";
 import type { GoogleChatConfig } from "./types.googlechat.js";
 import type { IMessageConfig } from "./types.imessage.js";
+import type { ChannelImplicitMentionsConfig } from "./types.implicit-mentions.js";
 import type { IrcConfig } from "./types.irc.js";
 import type { MSTeamsConfig } from "./types.msteams.js";
 import type { SignalConfig } from "./types.signal.js";
@@ -9,46 +12,39 @@ import type { SlackConfig } from "./types.slack.js";
 import type { TelegramConfig } from "./types.telegram.js";
 import type { WhatsAppConfig } from "./types.whatsapp.js";
 
-export type ChannelHeartbeatVisibilityConfig = {
-  /** Show HEARTBEAT_OK acknowledgments in chat (default: false). */
-  showOk?: boolean;
-  /** Show heartbeat alerts with actual content (default: true). */
-  showAlerts?: boolean;
-  /** Emit indicator events for UI status display (default: true). */
-  useIndicator?: boolean;
-};
+export type {
+  ChannelHealthMonitorConfig,
+  ChannelHeartbeatVisibilityConfig,
+} from "./types.channel-health.js";
+export type { ChannelBotLoopProtectionConfig } from "./types.bot-loop-protection.js";
+export type { ChannelImplicitMentionsConfig } from "./types.implicit-mentions.js";
 
 export type ChannelDefaultsConfig = {
-  groupPolicy?: GroupPolicy;
-  /** Default heartbeat visibility for all channels. */
+  /** @deprecated Doctor-only legacy input. */
   heartbeat?: ChannelHeartbeatVisibilityConfig;
-};
-
-/**
- * Base type for extension channel config sections.
- * Extensions can use this as a starting point for their channel config.
- */
-export type ExtensionChannelConfig = {
-  enabled?: boolean;
-  allowFrom?: string | string[];
-  dmPolicy?: string;
   groupPolicy?: GroupPolicy;
-  accounts?: Record<string, unknown>;
-  [key: string]: unknown;
+  contextVisibility?: ContextVisibilityMode;
+  /** @deprecated Doctor input only; use automation delivery policy. */
+  heartbeatVisibility?: ChannelHeartbeatVisibilityConfig;
+  botLoopProtection?: ChannelBotLoopProtectionConfig;
+  implicitMentions?: ChannelImplicitMentionsConfig;
 };
 
-export type ChannelsConfig = {
+export type ChannelModelByChannelConfig = Record<string, Record<string, string>>;
+
+type OpenWorldChannelConfig = ReturnType<typeof JSON.parse>;
+
+export interface ChannelsConfig {
   defaults?: ChannelDefaultsConfig;
-  whatsapp?: WhatsAppConfig;
-  telegram?: TelegramConfig;
+  modelByChannel?: ChannelModelByChannelConfig;
   discord?: DiscordConfig;
-  irc?: IrcConfig;
   googlechat?: GoogleChatConfig;
-  slack?: SlackConfig;
-  signal?: SignalConfig;
   imessage?: IMessageConfig;
+  irc?: IrcConfig;
   msteams?: MSTeamsConfig;
-  // Extension channels use dynamic keys - use ExtensionChannelConfig in extensions
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  [key: string]: any;
-};
+  signal?: SignalConfig;
+  slack?: SlackConfig;
+  telegram?: TelegramConfig;
+  whatsapp?: WhatsAppConfig;
+  [key: string]: OpenWorldChannelConfig;
+}

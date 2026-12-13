@@ -1,62 +1,33 @@
-import { normalizeAgentId } from "../../routing/session-key.js";
-import { truncateUtf16Safe } from "../../utils.js";
-import type { CronPayload } from "../types.js";
+import { truncateWithMarker } from "@openclaw/normalization-core/utf16-slice";
+export { normalizeOptionalAgentId } from "../../routing/session-key.js";
 
 export function normalizeRequiredName(raw: unknown) {
   if (typeof raw !== "string") {
-    throw new Error("cron job name is required");
+    throw new Error("automation name is required");
   }
   const name = raw.trim();
   if (!name) {
-    throw new Error("cron job name is required");
+    throw new Error("automation name is required");
   }
   return name;
 }
 
-export function normalizeOptionalText(raw: unknown) {
-  if (typeof raw !== "string") {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  return trimmed ? trimmed : undefined;
-}
-
 function truncateText(input: string, maxLen: number) {
-  if (input.length <= maxLen) {
-    return input;
-  }
-  return `${truncateUtf16Safe(input, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  return truncateWithMarker(input, maxLen, { marker: "…", reserve: 1, trimEnd: true });
 }
 
-export function normalizeOptionalAgentId(raw: unknown) {
-  if (typeof raw !== "string") {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return normalizeAgentId(trimmed);
-}
-
-export function normalizeOptionalSessionKey(raw: unknown) {
-  if (typeof raw !== "string") {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  return trimmed || undefined;
-}
-
-export function inferLegacyName(job: {
+export function inferCronJobName(job: {
   schedule?: { kind?: unknown; everyMs?: unknown; expr?: unknown };
-  payload?: { kind?: unknown; text?: unknown; message?: unknown };
+  payload?: { kind?: unknown; text?: unknown; message?: unknown; argv?: unknown };
 }) {
   const text =
     job?.payload?.kind === "systemEvent" && typeof job.payload.text === "string"
       ? job.payload.text
       : job?.payload?.kind === "agentTurn" && typeof job.payload.message === "string"
         ? job.payload.message
-        : "";
+        : job?.payload?.kind === "command" && Array.isArray(job.payload.argv)
+          ? job.payload.argv.join(" ")
+          : "";
   const firstLine =
     text
       .split("\n")
@@ -76,12 +47,5 @@ export function inferLegacyName(job: {
   if (kind === "at") {
     return "One-shot";
   }
-  return "Cron job";
-}
-
-export function normalizePayloadToSystemText(payload: CronPayload) {
-  if (payload.kind === "systemEvent") {
-    return payload.text.trim();
-  }
-  return payload.message.trim();
+  return "Automation";
 }

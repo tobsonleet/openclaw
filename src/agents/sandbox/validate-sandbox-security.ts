@@ -5,12 +5,24 @@
  * Enforced at runtime when creating sandbox containers.
  */
 
-import { existsSync, realpathSync } from "node:fs";
-import { posix } from "node:path";
+import os from "node:os";
+import path from "node:path";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { resolveRequiredHomeDir, resolveRequiredOsHomeDir } from "../../infra/home-dir.js";
+import { splitSandboxBindSpec } from "./bind-spec.js";
+import { SANDBOX_AGENT_WORKSPACE_MOUNT } from "./constants.js";
+import {
+  getSandboxHostPathPolicyKey,
+  isSandboxHostPathAbsolute,
+  normalizeSandboxHostPath,
+  resolveSandboxHostPathViaExistingAncestor,
+} from "./host-paths.js";
+import { formatPodmanNetworkBlockedMessage, getBlockedNetworkModeReason } from "./network-mode.js";
+import { mountTargetCoversPodmanInit, PODMAN_INIT_PATH } from "./podman-init-mount.js";
+import type { SandboxDockerConfig } from "./types.js";
 
 // Targeted denylist: host paths that should never be exposed inside sandbox containers.
-// Exported for reuse in security audit collectors.
-export const BLOCKED_HOST_PATHS = [
+const BLOCKED_HOST_PATHS = [
   "/etc",
   "/private/etc",
   "/proc",
@@ -27,143 +39,327 @@ export const BLOCKED_HOST_PATHS = [
   "/run/docker.sock",
 ];
 
-const BLOCKED_NETWORK_MODES = new Set(["host"]);
+const BLOCKED_HOME_SUBPATHS = [
+  ".aws",
+  ".cargo",
+  ".config",
+  ".docker",
+  ".gnupg",
+  ".netrc",
+  ".npm",
+  ".ssh",
+] as const;
+
 const BLOCKED_SECCOMP_PROFILES = new Set(["unconfined"]);
 const BLOCKED_APPARMOR_PROFILES = new Set(["unconfined"]);
+const RESERVED_CONTAINER_TARGET_PATHS = ["/workspace", SANDBOX_AGENT_WORKSPACE_MOUNT];
+let blockedHostPathsCache:
+  | {
+      key: string;
+      paths: string[];
+    }
+  | undefined;
 
-export type BlockedBindReason =
+type BindValidationConfig = Pick<
+  SandboxDockerConfig,
+  | "binds"
+  | "agentBindSource"
+  | "dangerouslyAllowExternalBindSources"
+  | "dangerouslyAllowReservedContainerTargets"
+> & { allowedSourceRoots?: string[] };
+
+type ValidateNetworkModeOptions = {
+  backend?: string;
+  allowContainerNamespaceJoin?: boolean;
+  allowDangerousNetworkMode?: boolean;
+};
+
+type BlockedBindSourceReason =
   | { kind: "targets"; blockedPath: string }
   | { kind: "covers"; blockedPath: string }
   | { kind: "non_absolute"; sourcePath: string };
+
+type BlockedBindReason =
+  | BlockedBindSourceReason
+  | { kind: "podman_init_target" }
+  | { kind: "outside_allowed_roots"; sourcePath: string; allowedRoots: string[] }
+  | { kind: "reserved_target"; targetPath: string; reservedPath: string };
 
 /**
  * Parse the host/source path from a Docker bind mount string.
  * Format: `source:target[:mode]`
  */
-export function parseBindSourcePath(bind: string): string {
-  const trimmed = bind.trim();
-  const firstColon = trimmed.indexOf(":");
-  if (firstColon <= 0) {
-    // No colon or starts with colon — treat as source.
-    return trimmed;
-  }
-  return trimmed.slice(0, firstColon);
+function parseBindSourcePath(bind: string): string {
+  return splitSandboxBindSpec(bind)?.host ?? bind;
 }
 
 /**
- * Normalize a POSIX path: resolve `.`, `..`, collapse `//`, strip trailing `/`.
- */
-export function normalizeHostPath(raw: string): string {
-  const trimmed = raw.trim();
-  return posix.normalize(trimmed).replace(/\/+$/, "") || "/";
-}
-
-/**
- * String-only blocked-path check (no filesystem I/O).
+ * Check lexical and canonical sources against blocked paths.
  * Blocks:
  * - binds that target blocked paths (equal or under)
  * - binds that cover the system root (mounting "/" is never safe)
  * - non-absolute source paths (relative / volume names) because they are hard to validate safely
  */
-export function getBlockedBindReason(bind: string): BlockedBindReason | null {
+export function getBlockedBindReason(bind: string): BlockedBindSourceReason | null {
   const sourceRaw = parseBindSourcePath(bind);
-  if (!sourceRaw.startsWith("/")) {
+  if (!isSandboxHostPathAbsolute(sourceRaw)) {
     return { kind: "non_absolute", sourcePath: sourceRaw };
   }
+  const normalized = normalizeSandboxHostPath(sourceRaw);
+  const blockedHostPaths = getBlockedHostPaths();
+  const directReason = getBlockedReasonForSourcePath(normalized, blockedHostPaths);
+  if (directReason) {
+    return directReason;
+  }
 
-  const normalized = normalizeHostPath(sourceRaw);
-  return getBlockedReasonForSourcePath(normalized);
+  const canonical = resolveSandboxHostPathViaExistingAncestor(normalized);
+  if (canonical !== normalized) {
+    return getBlockedReasonForSourcePath(canonical, blockedHostPaths);
+  }
+
+  return null;
 }
 
-export function getBlockedReasonForSourcePath(sourceNormalized: string): BlockedBindReason | null {
+function getBlockedReasonForSourcePath(
+  sourceNormalized: string,
+  blockedHostPaths: string[],
+): BlockedBindSourceReason | null {
   if (sourceNormalized === "/") {
     return { kind: "covers", blockedPath: "/" };
   }
-  for (const blocked of BLOCKED_HOST_PATHS) {
-    if (sourceNormalized === blocked || sourceNormalized.startsWith(blocked + "/")) {
+  for (const blocked of blockedHostPaths) {
+    if (isPathInsidePolicyPath(blocked, sourceNormalized)) {
       return { kind: "targets", blockedPath: blocked };
+    }
+    // Parent mounts can expose blocked descendants such as HOME credentials or
+    // the Docker socket directory even when the source root itself is allowed.
+    if (isPathInsidePolicyPath(sourceNormalized, blocked)) {
+      return { kind: "covers", blockedPath: blocked };
     }
   }
 
   return null;
 }
 
-function tryRealpathAbsolute(path: string): string {
-  if (!path.startsWith("/")) {
-    return path;
+function getBlockedHostPaths(): string[] {
+  const cacheKey = JSON.stringify({
+    home: process.env.HOME,
+    openclawHome: process.env.OPENCLAW_HOME,
+    osHome: os.homedir(),
+    userProfile: process.env.USERPROFILE,
+  });
+  if (blockedHostPathsCache?.key === cacheKey) {
+    return blockedHostPathsCache.paths;
   }
-  if (!existsSync(path)) {
-    return path;
+  const blocked = new Set(BLOCKED_HOST_PATHS.map(normalizeSandboxHostPath));
+  for (const home of getBlockedHomeRoots()) {
+    for (const suffix of BLOCKED_HOME_SUBPATHS) {
+      blocked.add(normalizeSandboxHostPath(path.posix.join(home, suffix)));
+    }
   }
-  try {
-    // Use native when available (keeps platform semantics); normalize for prefix checks.
-    return normalizeHostPath(realpathSync.native(path));
-  } catch {
-    return path;
-  }
+  blockedHostPathsCache = { key: cacheKey, paths: [...blocked] };
+  return blockedHostPathsCache.paths;
 }
 
-function formatBindBlockedError(params: { bind: string; reason: BlockedBindReason }): Error {
-  if (params.reason.kind === "non_absolute") {
-    return new Error(
-      `Sandbox security: bind mount "${params.bind}" uses a non-absolute source path ` +
-        `"${params.reason.sourcePath}". Only absolute POSIX paths are supported for sandbox binds.`,
+function getBlockedHomeRoots(): string[] {
+  const roots = new Set<string>();
+  for (const candidate of [
+    process.env.OPENCLAW_HOME,
+    process.env.HOME,
+    process.env.USERPROFILE,
+    resolveRequiredHomeDir(process.env, os.homedir),
+    resolveRequiredOsHomeDir(process.env, os.homedir),
+  ]) {
+    if (!candidate) {
+      continue;
+    }
+    const normalized = normalizeSandboxHostPath(candidate);
+    if (normalized !== "/") {
+      roots.add(normalized);
+    }
+    const canonical = resolveSandboxHostPathViaExistingAncestor(normalized);
+    if (canonical !== "/") {
+      roots.add(canonical);
+    }
+  }
+  return [...roots];
+}
+
+function normalizeAllowedRoots(roots: string[] | undefined): string[] {
+  if (!roots?.length) {
+    return [];
+  }
+  const normalized = roots.filter(isSandboxHostPathAbsolute).map(normalizeSandboxHostPath);
+  const expanded = new Set<string>();
+  for (const root of normalized) {
+    expanded.add(root);
+    const real = resolveSandboxHostPathViaExistingAncestor(root);
+    if (real !== root) {
+      expanded.add(real);
+    }
+  }
+  return [...expanded];
+}
+
+function isPathInsidePolicyPath(root: string, target: string): boolean {
+  const rootKey = getSandboxHostPathPolicyKey(root);
+  const targetKey = getSandboxHostPathPolicyKey(target);
+  if (rootKey === "/") {
+    return true;
+  }
+  const rootPrefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
+  return targetKey === rootKey || targetKey.startsWith(rootPrefix);
+}
+
+function getOutsideAllowedRootsReason(
+  sourceNormalized: string,
+  allowedRoots: string[],
+): BlockedBindReason | null {
+  if (allowedRoots.length === 0) {
+    return null;
+  }
+  for (const root of allowedRoots) {
+    if (isPathInsidePolicyPath(root, sourceNormalized)) {
+      return null;
+    }
+  }
+  return {
+    kind: "outside_allowed_roots",
+    sourcePath: sourceNormalized,
+    allowedRoots,
+  };
+}
+
+function getReservedTargetReason(bind: string): BlockedBindReason | null {
+  const targetRaw = splitSandboxBindSpec(bind)?.container;
+  if (!targetRaw || !targetRaw.startsWith("/")) {
+    return null;
+  }
+  const target = normalizeSandboxHostPath(targetRaw);
+  for (const reserved of RESERVED_CONTAINER_TARGET_PATHS) {
+    if (isPathInsidePolicyPath(reserved, target)) {
+      return {
+        kind: "reserved_target",
+        targetPath: target,
+        reservedPath: reserved,
+      };
+    }
+  }
+  return null;
+}
+
+function formatBindRefusal(
+  bind: string,
+  reason: BlockedBindReason,
+  dockerConfigPath: string,
+): string {
+  const prefix = `Sandbox security: bind mount "${bind}"`;
+  if (reason.kind === "non_absolute") {
+    return (
+      `${prefix} uses a non-absolute source path "${reason.sourcePath}". ` +
+      "Only absolute POSIX or Windows drive-letter paths are supported for sandbox binds."
     );
   }
-  const verb = params.reason.kind === "covers" ? "covers" : "targets";
-  return new Error(
-    `Sandbox security: bind mount "${params.bind}" ${verb} blocked path "${params.reason.blockedPath}". ` +
-      "Mounting system directories (or Docker socket paths) into sandbox containers is not allowed. " +
-      "Use project-specific paths instead (e.g. /home/user/myproject).",
+  if (reason.kind === "outside_allowed_roots") {
+    return (
+      `${prefix} source "${reason.sourcePath}" is outside allowed roots (${reason.allowedRoots.join(", ")}). ` +
+      `Set ${dockerConfigPath}.dangerouslyAllowExternalBindSources to true only when you fully trust this runtime.`
+    );
+  }
+  if (reason.kind === "podman_init_target") {
+    return `${prefix} conflicts with Podman's init path at ${PODMAN_INIT_PATH}. Remove the bind or change its target.`;
+  }
+  if (reason.kind === "reserved_target") {
+    return (
+      `${prefix} targets reserved container path "${reason.reservedPath}" ` +
+      `(resolved target: "${reason.targetPath}"). This can shadow OpenClaw sandbox mounts. ` +
+      `Set ${dockerConfigPath}.dangerouslyAllowReservedContainerTargets to true only when you fully trust this runtime.`
+    );
+  }
+  const verb = reason.kind === "covers" ? "covers" : "targets";
+  return (
+    `${prefix} ${verb} blocked path "${reason.blockedPath}". ` +
+    "Mounting system directories, credential paths, or Docker socket paths into sandbox containers is not allowed. " +
+    "Use project-specific paths instead (e.g. /home/user/myproject)."
   );
 }
 
-/**
- * Validate bind mounts — throws if any source path is dangerous.
- * Includes a symlink/realpath pass when the source path exists.
- */
-export function validateBindMounts(binds: string[] | undefined): void {
-  if (!binds?.length) {
+export function* iterateSandboxBindRefusals(cfg: BindValidationConfig, backend?: string) {
+  if (!cfg.binds?.length) {
     return;
   }
 
-  for (const rawBind of binds) {
-    const bind = rawBind.trim();
-    if (!bind) {
+  const allowedRoots = normalizeAllowedRoots(cfg.allowedSourceRoots);
+  for (const [index, bind] of cfg.binds.entries()) {
+    if (!bind.trim()) {
       continue;
     }
 
-    // Fast string-only check (covers .., //, ancestor/descendant logic).
-    const blocked = getBlockedBindReason(bind);
-    if (blocked) {
-      throw formatBindBlockedError({ bind, reason: blocked });
+    const target = backend === "podman" ? splitSandboxBindSpec(bind)?.container : undefined;
+    let reason: BlockedBindReason | null =
+      target && mountTargetCoversPodmanInit(target)
+        ? { kind: "podman_init_target" }
+        : getBlockedBindReason(bind);
+    if (!reason && cfg.dangerouslyAllowReservedContainerTargets !== true) {
+      reason = getReservedTargetReason(bind);
     }
-
-    // Symlink escape hardening: resolve existing absolute paths and re-check.
-    const sourceRaw = parseBindSourcePath(bind);
-    const sourceNormalized = normalizeHostPath(sourceRaw);
-    const sourceReal = tryRealpathAbsolute(sourceNormalized);
-    if (sourceReal !== sourceNormalized) {
-      const reason = getBlockedReasonForSourcePath(sourceReal);
-      if (reason) {
-        throw formatBindBlockedError({ bind, reason });
+    if (!reason && cfg.dangerouslyAllowExternalBindSources !== true) {
+      const source = normalizeSandboxHostPath(parseBindSourcePath(bind));
+      for (const sourcePath of [source, resolveSandboxHostPathViaExistingAncestor(source)]) {
+        reason = getOutsideAllowedRootsReason(sourcePath, allowedRoots);
+        if (reason) {
+          break;
+        }
       }
+    }
+    if (reason) {
+      const agentSource = cfg.agentBindSource;
+      const usesAgentConfig =
+        agentSource &&
+        ((agentSource.startIndex !== undefined && index >= agentSource.startIndex) ||
+          (reason.kind === "outside_allowed_roots" && agentSource.externalSourcesDisabled) ||
+          (reason.kind === "reserved_target" && agentSource.reservedTargetsDisabled));
+      const dockerConfigPath = usesAgentConfig
+        ? `agents.entries.${agentSource.agentId}.sandbox.docker`
+        : "agents.defaults.sandbox.docker";
+      yield { bind, kind: reason.kind, message: formatBindRefusal(bind, reason, dockerConfigPath) };
     }
   }
 }
 
-export function validateNetworkMode(network: string | undefined): void {
-  if (network && BLOCKED_NETWORK_MODES.has(network.trim().toLowerCase())) {
+export function validateNetworkMode(
+  network: string | undefined,
+  options?: ValidateNetworkModeOptions,
+): void {
+  const blockedReason = getBlockedNetworkModeReason({
+    network,
+    backend: options?.backend,
+    allowContainerNamespaceJoin: options?.allowContainerNamespaceJoin,
+    allowDangerousNetworkMode: options?.allowDangerousNetworkMode,
+  });
+  if (blockedReason === "host") {
     throw new Error(
       `Sandbox security: network mode "${network}" is blocked. ` +
         'Network "host" mode bypasses container network isolation. ' +
         'Use "bridge" or "none" instead.',
     );
   }
+
+  if (blockedReason === "podman_host_loopback") {
+    throw new Error(formatPodmanNetworkBlockedMessage(network));
+  }
+
+  if (blockedReason === "container_namespace_join") {
+    throw new Error(
+      `Sandbox security: network mode "${network}" is blocked by default. ` +
+        'Network "container:*" joins another container namespace and bypasses sandbox network isolation. ' +
+        "Use a custom bridge network, or set dangerouslyAllowContainerNamespaceJoin=true only when you fully trust this runtime.",
+    );
+  }
 }
 
-export function validateSeccompProfile(profile: string | undefined): void {
-  if (profile && BLOCKED_SECCOMP_PROFILES.has(profile.trim().toLowerCase())) {
+function validateSeccompProfile(profile: string | undefined): void {
+  if (profile && BLOCKED_SECCOMP_PROFILES.has(normalizeOptionalLowercaseString(profile) ?? "")) {
     throw new Error(
       `Sandbox security: seccomp profile "${profile}" is blocked. ` +
         "Disabling seccomp removes syscall filtering and weakens sandbox isolation. " +
@@ -172,8 +368,8 @@ export function validateSeccompProfile(profile: string | undefined): void {
   }
 }
 
-export function validateApparmorProfile(profile: string | undefined): void {
-  if (profile && BLOCKED_APPARMOR_PROFILES.has(profile.trim().toLowerCase())) {
+function validateApparmorProfile(profile: string | undefined): void {
+  if (profile && BLOCKED_APPARMOR_PROFILES.has(normalizeOptionalLowercaseString(profile) ?? "")) {
     throw new Error(
       `Sandbox security: apparmor profile "${profile}" is blocked. ` +
         "Disabling AppArmor removes mandatory access controls and weakens sandbox isolation. " +
@@ -182,14 +378,24 @@ export function validateApparmorProfile(profile: string | undefined): void {
   }
 }
 
-export function validateSandboxSecurity(cfg: {
-  binds?: string[];
-  network?: string;
-  seccompProfile?: string;
-  apparmorProfile?: string;
-}): void {
-  validateBindMounts(cfg.binds);
-  validateNetworkMode(cfg.network);
+export function validateSandboxSecurity(
+  cfg: {
+    network?: string;
+    backend?: string;
+    seccompProfile?: string;
+    apparmorProfile?: string;
+    dangerouslyAllowContainerNamespaceJoin?: boolean;
+    dangerous_network_mode?: boolean;
+  } & BindValidationConfig,
+): void {
+  for (const refusal of iterateSandboxBindRefusals(cfg)) {
+    throw new Error(refusal.message);
+  }
+  validateNetworkMode(cfg.network, {
+    backend: cfg.backend,
+    allowContainerNamespaceJoin: cfg.dangerouslyAllowContainerNamespaceJoin === true,
+    allowDangerousNetworkMode: cfg.dangerous_network_mode === true,
+  });
   validateSeccompProfile(cfg.seccompProfile);
   validateApparmorProfile(cfg.apparmorProfile);
 }

@@ -1,43 +1,36 @@
-import { redactToolDetail } from "../logging/redact.js";
+/**
+ * User-facing tool display formatter.
+ *
+ * Builds labels and compact details from tool metadata without affecting execution semantics.
+ */
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
 import { shortenHomeInString } from "../utils.js";
+import { formatSubagentProgressReference } from "./agent-activity-presentation.js";
+import { unwrapToolCallForDisplay } from "./tool-display-call.js";
 import {
   defaultTitle,
   formatDetailKey,
-  normalizeToolName,
-  normalizeVerb,
-  resolveActionSpec,
-  resolveDetailFromKeys,
-  resolveExecDetail,
-  resolveReadDetail,
-  resolveWebFetchDetail,
-  resolveWebSearchDetail,
-  resolveWriteDetail,
-  type ToolDisplaySpec as ToolDisplaySpecBase,
+  normalizeToolDisplayName,
+  resolveToolDetailForArgs,
 } from "./tool-display-common.js";
-import TOOL_DISPLAY_JSON from "./tool-display.json" with { type: "json" };
+import { TOOL_DISPLAY_CONFIG } from "./tool-display-detail-config.js";
+import type { ToolDetailMode } from "./tool-display-exec.js";
 
-type ToolDisplaySpec = ToolDisplaySpecBase & {
-  emoji?: string;
-};
-
-type ToolDisplayConfig = {
-  version?: number;
-  fallback?: ToolDisplaySpec;
-  tools?: Record<string, ToolDisplaySpec>;
-};
-
-export type ToolDisplay = {
+type ToolDisplay = {
   name: string;
-  emoji: string;
+  icon: string;
   title: string;
   label: string;
-  verb?: string;
   detail?: string;
+  progress?: { label: string; detail?: string };
 };
 
-const TOOL_DISPLAY_CONFIG = TOOL_DISPLAY_JSON as ToolDisplayConfig;
-const FALLBACK = TOOL_DISPLAY_CONFIG.fallback ?? { emoji: "🧩" };
-const TOOL_MAP = TOOL_DISPLAY_CONFIG.tools ?? {};
+const FALLBACK = TOOL_DISPLAY_CONFIG.fallback;
+const TOOL_MAP = TOOL_DISPLAY_CONFIG.tools;
 const DETAIL_LABEL_OVERRIDES: Record<string, string> = {
   agentId: "agent",
   sessionKey: "session",
@@ -56,98 +49,98 @@ const DETAIL_LABEL_OVERRIDES: Record<string, string> = {
   pollQuestion: "poll",
   maxChars: "max chars",
 };
-const MAX_DETAIL_ENTRIES = 8;
 
 export function resolveToolDisplay(params: {
   name?: string;
   args?: unknown;
   meta?: string;
+  detailMode?: ToolDetailMode;
 }): ToolDisplay {
-  const name = normalizeToolName(params.name);
-  const key = name.toLowerCase();
+  const call = unwrapToolCallForDisplay({ name: params.name, args: params.args });
+  const name = normalizeToolDisplayName(call.name);
+  const key = normalizeLowercaseStringOrEmpty(name);
   const spec = TOOL_MAP[key];
-  const emoji = spec?.emoji ?? FALLBACK.emoji ?? "🧩";
   const title = spec?.title ?? defaultTitle(name);
   const label = spec?.label ?? title;
-  const actionRaw =
-    params.args && typeof params.args === "object"
-      ? ((params.args as Record<string, unknown>).action as string | undefined)
-      : undefined;
-  const action = typeof actionRaw === "string" ? actionRaw.trim() : undefined;
-  const actionSpec = resolveActionSpec(spec, action);
-  const fallbackVerb =
-    key === "web_search"
-      ? "search"
-      : key === "web_fetch"
-        ? "fetch"
-        : key.replace(/_/g, " ").replace(/\./g, " ");
-  const verb = normalizeVerb(actionSpec?.label ?? action ?? fallbackVerb);
-
-  let detail: string | undefined;
-  if (key === "exec") {
-    detail = resolveExecDetail(params.args);
-  }
-  if (!detail && key === "read") {
-    detail = resolveReadDetail(params.args);
-  }
-  if (!detail && (key === "write" || key === "edit" || key === "attach")) {
-    detail = resolveWriteDetail(key, params.args);
-  }
-
-  if (!detail && key === "web_search") {
-    detail = resolveWebSearchDetail(params.args);
-  }
-
-  if (!detail && key === "web_fetch") {
-    detail = resolveWebFetchDetail(params.args);
-  }
-
-  const detailKeys = actionSpec?.detailKeys ?? spec?.detailKeys ?? FALLBACK.detailKeys ?? [];
-  if (!detail && detailKeys.length > 0) {
-    detail = resolveDetailFromKeys(params.args, detailKeys, {
-      mode: "summary",
-      maxEntries: MAX_DETAIL_ENTRIES,
-      formatKey: (raw) => formatDetailKey(raw, DETAIL_LABEL_OVERRIDES),
-    });
-  }
-
-  if (!detail && params.meta) {
-    detail = params.meta;
-  }
-
-  if (detail) {
-    detail = shortenHomeInString(detail);
-  }
-
+  const args = asOptionalObjectRecord(call.args);
+  const action = normalizeOptionalString(args?.action);
+  const progressSpec = (action ? spec?.actions?.[action]?.progress : undefined) ?? spec?.progress;
+  const detail = resolveToolDetailForArgs({
+    toolKey: key,
+    args: call.args,
+    meta: params.meta,
+    spec,
+    fallbackDetailKeys: FALLBACK.detailKeys,
+    detailMode: "summary",
+    toolDetailMode: params.detailMode,
+    detailFormatKey: (raw) => formatDetailKey(raw, DETAIL_LABEL_OVERRIDES),
+  });
+  const progressDetail = progressSpec
+    ? resolveToolDetailForArgs({
+        toolKey: key,
+        args: call.args,
+        spec: progressSpec,
+        detailMode: "summary",
+        detailFormatKey: (raw) => formatDetailKey(raw, DETAIL_LABEL_OVERRIDES),
+      })
+    : undefined;
+  const referenceValue = normalizeOptionalString(
+    progressSpec?.referenceKey && args?.[progressSpec.referenceKey],
+  );
+  const reference = formatSubagentProgressReference(referenceValue);
   return {
     name,
-    emoji,
+    icon: spec?.icon ?? FALLBACK.icon,
     title,
     label,
-    verb,
-    detail,
+    detail: detail ? shortenHomeInString(detail) : detail,
+    ...(progressSpec
+      ? {
+          progress: {
+            label: progressSpec.label,
+            detail:
+              [
+                reference && progressDetail === referenceValue ? undefined : progressDetail,
+                reference,
+              ]
+                .filter(Boolean)
+                .join(" ") || undefined,
+          },
+        }
+      : {}),
   };
 }
 
 export function formatToolDetail(display: ToolDisplay): string | undefined {
-  const detailRaw = display.detail ? redactToolDetail(display.detail) : undefined;
-  if (!detailRaw) {
-    return undefined;
+  return display.detail || undefined;
+}
+
+export function inferToolMetaFromArgsCore(
+  toolName: string,
+  args: unknown,
+  options?: { detailMode?: ToolDetailMode },
+): string | undefined {
+  return formatToolDetail(
+    resolveToolDisplay({ name: toolName, args, detailMode: options?.detailMode }),
+  );
+}
+
+export function isShellToolDisplayName(name: string | undefined): boolean {
+  const normalized = normalizeLowercaseStringOrEmpty(name);
+  return normalized === "bash" || normalized === "exec" || normalized === "shell";
+}
+
+export function isCommandBearingToolCall(name: string | undefined, args?: unknown): boolean {
+  if (isShellToolDisplayName(name)) {
+    return true;
   }
-  if (detailRaw.includes(" · ")) {
-    const compact = detailRaw
-      .split(" · ")
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0)
-      .join(", ");
-    return compact ? `with ${compact}` : undefined;
-  }
-  return detailRaw;
+  return normalizeOptionalString(asOptionalObjectRecord(args)?.command) !== undefined;
 }
 
 export function formatToolSummary(display: ToolDisplay): string {
   const detail = formatToolDetail(display);
-  return detail
-    ? `${display.emoji} ${display.label}: ${detail}`
-    : `${display.emoji} ${display.label}`;
+  if (detail && isShellToolDisplayName(display.name)) {
+    return detail;
+  }
+  return detail ? `${display.label}: ${detail}` : display.label;
 }

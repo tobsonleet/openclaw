@@ -1,387 +1,414 @@
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import { request as httpRequest } from "node:http";
-import net from "node:net";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { expectDefined } from "@openclaw/normalization-core";
 import { afterAll, describe, expect, it } from "vitest";
 import { GatewayClient } from "../src/gateway/client.js";
-import { connectGatewayClient } from "../src/gateway/test-helpers.e2e.js";
+import { requireGatewayRecord } from "../src/gateway/test-helpers.assertions.js";
+import { buildMockOpenAiResponsesProvider } from "../src/gateway/test-openai-responses-model.js";
 import { loadOrCreateDeviceIdentity } from "../src/infra/device-identity.js";
-import { sleep } from "../src/utils.js";
 import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../src/utils/message-channel.js";
+import {
+  type GatewayInstance,
+  connectNode,
+  connectGatewayStatusClient,
+  postJson,
+  stopGatewayInstance,
+  waitForNodeStatus,
+} from "./helpers/gateway-e2e-harness.js";
+import { connectProofClient, readRequestText } from "./helpers/gateway-integration-fixtures.js";
+import {
+  createOpenAiResponsesModelConfig,
+  startOpenAiResponsesModelServer,
+} from "./helpers/openai-responses-model-fixture.js";
+import { writeOpenAiResponsesText } from "./helpers/openai-responses-sse.js";
+import { createOpenClawTestInstance } from "./helpers/openclaw-test-instance.js";
+import { waitForFile } from "./helpers/process-wait.js";
+import { runQaGatewayFixture } from "./helpers/qa-gateway-cleanup.js";
 
-type GatewayInstance = {
-  name: string;
-  port: number;
-  hookToken: string;
-  gatewayToken: string;
-  homeDir: string;
-  stateDir: string;
-  configPath: string;
-  child: ChildProcessWithoutNullStreams;
-  stdout: string[];
-  stderr: string[];
-};
-
-type NodeListPayload = {
-  nodes?: Array<{ nodeId?: string; connected?: boolean; paired?: boolean }>;
-};
-
-const GATEWAY_START_TIMEOUT_MS = 45_000;
 const E2E_TIMEOUT_MS = 120_000;
 
-const getFreePort = async () => {
-  const srv = net.createServer();
-  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-  const addr = srv.address();
-  if (!addr || typeof addr === "string") {
-    srv.close();
-    throw new Error("failed to bind ephemeral port");
+const CLOCK_SHIFT_PRELOAD = `
+import { existsSync, writeFileSync } from "node:fs";
+
+const shiftPath = process.env.NODE_INVOKE_CLOCK_SHIFT_PATH;
+const shiftReadyPath = process.env.NODE_INVOKE_CLOCK_SHIFT_READY_PATH;
+const offsetMs = Number(process.env.NODE_INVOKE_CLOCK_SHIFT_MS ?? "0");
+const originalNow = Date.now.bind(Date);
+const timer = setInterval(() => {
+  if (!shiftPath || !existsSync(shiftPath)) {
+    return;
   }
-  await new Promise<void>((resolve) => srv.close(() => resolve()));
-  return addr.port;
-};
-
-const waitForPortOpen = async (
-  proc: ChildProcessWithoutNullStreams,
-  chunksOut: string[],
-  chunksErr: string[],
-  port: number,
-  timeoutMs: number,
-) => {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    if (proc.exitCode !== null) {
-      const stdout = chunksOut.join("");
-      const stderr = chunksErr.join("");
-      throw new Error(
-        `gateway exited before listening (code=${String(proc.exitCode)} signal=${String(proc.signalCode)})\n` +
-          `--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}`,
-      );
-    }
-
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const socket = net.connect({ host: "127.0.0.1", port });
-        socket.once("connect", () => {
-          socket.destroy();
-          resolve();
-        });
-        socket.once("error", (err) => {
-          socket.destroy();
-          reject(err);
-        });
-      });
-      return;
-    } catch {
-      // keep polling
-    }
-
-    await sleep(25);
+  clearInterval(timer);
+  Date.now = () => originalNow() + offsetMs;
+  if (shiftReadyPath) {
+    writeFileSync(shiftReadyPath, "ready\\n");
   }
-  const stdout = chunksOut.join("");
-  const stderr = chunksErr.join("");
-  throw new Error(
-    `timeout waiting for gateway to listen on port ${port}\n` +
-      `--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}`,
+}, 10);
+timer.unref();
+`;
+
+async function settleGatewayCleanups(cleanups: Array<() => unknown>) {
+  const results = await Promise.allSettled(cleanups.map(async (cleanup) => await cleanup()));
+  const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+  if (errors.length === 1) {
+    throw errors[0];
+  }
+  if (errors.length > 1) {
+    throw new AggregateError(errors, "Multi-Gateway cleanup failed");
+  }
+}
+
+async function cleanupGateways(instances: GatewayInstance[], clients: GatewayClient[]) {
+  // Failed client cleanup must not release files their Gateway may still use.
+  let clientsJoined = false;
+  await runQaGatewayFixture(
+    async () => {
+      await settleGatewayCleanups(clients.map((client) => () => client.stopAndWait()));
+      clientsJoined = true;
+    },
+    () =>
+      settleGatewayCleanups(
+        instances.map(
+          (instance) => () =>
+            clientsJoined ? stopGatewayInstance(instance) : instance.stopGateway(),
+        ),
+      ),
   );
-};
-
-const spawnGatewayInstance = async (name: string): Promise<GatewayInstance> => {
-  const port = await getFreePort();
-  const hookToken = `token-${name}-${randomUUID()}`;
-  const gatewayToken = `gateway-${name}-${randomUUID()}`;
-  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), `openclaw-e2e-${name}-`));
-  const configDir = path.join(homeDir, ".openclaw");
-  await fs.mkdir(configDir, { recursive: true });
-  const configPath = path.join(configDir, "openclaw.json");
-  const stateDir = path.join(configDir, "state");
-  const config = {
-    gateway: { port, auth: { mode: "token", token: gatewayToken } },
-    hooks: { enabled: true, token: hookToken, path: "/hooks" },
-  };
-  await fs.writeFile(configPath, JSON.stringify(config, null, 2), "utf8");
-
-  const stdout: string[] = [];
-  const stderr: string[] = [];
-  let child: ChildProcessWithoutNullStreams | null = null;
-
-  try {
-    child = spawn(
-      "node",
-      [
-        "dist/index.js",
-        "gateway",
-        "--port",
-        String(port),
-        "--bind",
-        "loopback",
-        "--allow-unconfigured",
-      ],
-      {
-        cwd: process.cwd(),
-        env: {
-          ...process.env,
-          HOME: homeDir,
-          OPENCLAW_CONFIG_PATH: configPath,
-          OPENCLAW_STATE_DIR: stateDir,
-          OPENCLAW_GATEWAY_TOKEN: "",
-          OPENCLAW_GATEWAY_PASSWORD: "",
-          OPENCLAW_SKIP_CHANNELS: "1",
-          OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
-          OPENCLAW_SKIP_CANVAS_HOST: "1",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
-    child.stdout?.on("data", (d) => stdout.push(String(d)));
-    child.stderr?.on("data", (d) => stderr.push(String(d)));
-
-    await waitForPortOpen(child, stdout, stderr, port, GATEWAY_START_TIMEOUT_MS);
-
-    return {
-      name,
-      port,
-      hookToken,
-      gatewayToken,
-      homeDir,
-      stateDir,
-      configPath,
-      child,
-      stdout,
-      stderr,
-    };
-  } catch (err) {
-    if (child && child.exitCode === null && !child.killed) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-    await fs.rm(homeDir, { recursive: true, force: true });
-    throw err;
-  }
-};
-
-const stopGatewayInstance = async (inst: GatewayInstance) => {
-  if (inst.child.exitCode === null && !inst.child.killed) {
-    try {
-      inst.child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }
-  const exited = await Promise.race([
-    new Promise<boolean>((resolve) => {
-      if (inst.child.exitCode !== null) {
-        return resolve(true);
-      }
-      inst.child.once("exit", () => resolve(true));
-    }),
-    sleep(5_000).then(() => false),
-  ]);
-  if (!exited && inst.child.exitCode === null && !inst.child.killed) {
-    try {
-      inst.child.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-  }
-  await fs.rm(inst.homeDir, { recursive: true, force: true });
-};
-
-const postJson = async (url: string, body: unknown, headers?: Record<string, string>) => {
-  const payload = JSON.stringify(body);
-  const parsed = new URL(url);
-  return await new Promise<{ status: number; json: unknown }>((resolve, reject) => {
-    const req = httpRequest(
-      {
-        method: "POST",
-        hostname: parsed.hostname,
-        port: Number(parsed.port),
-        path: `${parsed.pathname}${parsed.search}`,
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-          ...headers,
-        },
-      },
-      (res) => {
-        let data = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          data += chunk;
-        });
-        res.on("end", () => {
-          let json: unknown = null;
-          if (data.trim()) {
-            try {
-              json = JSON.parse(data);
-            } catch {
-              json = data;
-            }
-          }
-          resolve({ status: res.statusCode ?? 0, json });
-        });
-      },
-    );
-    req.on("error", reject);
-    req.write(payload);
-    req.end();
-  });
-};
-
-const connectNode = async (
-  inst: GatewayInstance,
-  label: string,
-): Promise<{ client: GatewayClient; nodeId: string }> => {
-  const identityPath = path.join(inst.homeDir, `${label}-device.json`);
-  const deviceIdentity = loadOrCreateDeviceIdentity(identityPath);
-  const nodeId = deviceIdentity.deviceId;
-  const client = await connectGatewayClient({
-    url: `ws://127.0.0.1:${inst.port}`,
-    token: inst.gatewayToken,
-    clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
-    clientDisplayName: label,
-    clientVersion: "1.0.0",
-    platform: "ios",
-    mode: GATEWAY_CLIENT_MODES.NODE,
-    role: "node",
-    scopes: [],
-    caps: ["system"],
-    commands: ["system.run"],
-    deviceIdentity,
-    timeoutMessage: `timeout waiting for ${label} to connect`,
-  });
-  return { client, nodeId };
-};
-
-const connectStatusClient = async (
-  inst: GatewayInstance,
-  timeoutMs = 5_000,
-): Promise<GatewayClient> => {
-  let settled = false;
-  let timer: NodeJS.Timeout | null = null;
-
-  return await new Promise<GatewayClient>((resolve, reject) => {
-    const finish = (err?: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve(client);
-    };
-
-    const client = new GatewayClient({
-      url: `ws://127.0.0.1:${inst.port}`,
-      connectDelayMs: 0,
-      token: inst.gatewayToken,
-      clientName: GATEWAY_CLIENT_NAMES.CLI,
-      clientDisplayName: `status-${inst.name}`,
-      clientVersion: "1.0.0",
-      platform: "test",
-      mode: GATEWAY_CLIENT_MODES.CLI,
-      onHelloOk: () => {
-        finish();
-      },
-      onConnectError: (err) => finish(err),
-      onClose: (code, reason) => {
-        finish(new Error(`gateway closed (${code}): ${reason}`));
-      },
-    });
-
-    timer = setTimeout(() => {
-      finish(new Error("timeout waiting for node.list"));
-    }, timeoutMs);
-
-    client.start();
-  });
-};
-
-const waitForNodeStatus = async (inst: GatewayInstance, nodeId: string, timeoutMs = 10_000) => {
-  const deadline = Date.now() + timeoutMs;
-  const client = await connectStatusClient(inst);
-  try {
-    while (Date.now() < deadline) {
-      const list = await client.request<NodeListPayload>("node.list", {});
-      const match = list.nodes?.find((n) => n.nodeId === nodeId);
-      if (match?.connected && match?.paired) {
-        return;
-      }
-      await sleep(50);
-    }
-  } finally {
-    client.stop();
-  }
-  throw new Error(`timeout waiting for node status for ${nodeId}`);
-};
+}
 
 describe("gateway multi-instance e2e", () => {
   const instances: GatewayInstance[] = [];
   const nodeClients: GatewayClient[] = [];
+  const acquisitions: Promise<unknown>[] = [];
+  const modelCleanups: Array<() => Promise<void>> = [];
 
   afterAll(async () => {
-    for (const client of nodeClients) {
-      client.stop();
-    }
-    for (const inst of instances) {
-      await stopGatewayInstance(inst);
-    }
+    // Join failed acquisitions' siblings before reading their retained owners.
+    await Promise.allSettled(acquisitions);
+    await runQaGatewayFixture(() => cleanupGateways(instances, nodeClients), ...modelCleanups);
   });
 
   it(
     "spins up two gateways and exercises WS + HTTP + node pairing",
     { timeout: E2E_TIMEOUT_MS },
     async () => {
-      const [gwA, gwB] = await Promise.all([spawnGatewayInstance("a"), spawnGatewayInstance("b")]);
-      instances.push(gwA, gwB);
-
-      const [hookResA, hookResB] = await Promise.all([
-        postJson(
-          `http://127.0.0.1:${gwA.port}/hooks/wake`,
-          {
-            text: "wake a",
-            mode: "now",
-          },
-          { "x-openclaw-token": gwA.hookToken },
+      const model = await startOpenAiResponsesModelServer({
+        modelId: "multi-gateway",
+        bindError: "multi-gateway model server did not bind",
+        onRequest: async (request, response) => {
+          await readRequestText(request);
+          writeOpenAiResponsesText(response, {
+            text: "Wake handled",
+            messageId: "multi-gateway-message",
+            responseId: "multi-gateway-response",
+          });
+        },
+      });
+      modelCleanups.push(model.close);
+      const spawnOwnedGateway = async (name: string) => {
+        // Immediate wakes run ordinary agent work, so these Gateways need a
+        // real configured runtime instead of the transport-only minimal fixture.
+        const inst = await createOpenClawTestInstance({
+          name,
+          config: createOpenAiResponsesModelConfig({
+            baseUrl: model.baseUrl,
+            providerId: "multi-gateway",
+            modelId: "multi-gateway",
+            reasoning: false,
+            toolProfile: "minimal",
+          }),
+          env: { OPENCLAW_SKIP_PROVIDERS: undefined, OPENCLAW_TEST_MINIMAL_GATEWAY: undefined },
+        });
+        instances.push(inst);
+        await inst.startGateway();
+        return inst;
+      };
+      const gatewayAcquisitions = [spawnOwnedGateway("a"), spawnOwnedGateway("b")] as const;
+      acquisitions.push(...gatewayAcquisitions);
+      const gateways = await Promise.all(gatewayAcquisitions);
+      const hookResults = await Promise.all(
+        gateways.map((gateway, index) =>
+          postJson(
+            `http://127.0.0.1:${gateway.port}/hooks/wake`,
+            { text: `wake ${index === 0 ? "a" : "b"}`, mode: "now" },
+            { "x-openclaw-token": gateway.hookToken },
+          ),
         ),
-        postJson(
-          `http://127.0.0.1:${gwB.port}/hooks/wake`,
-          {
-            text: "wake b",
-            mode: "now",
+      );
+      expect(hookResults, JSON.stringify(hookResults)).toMatchObject([
+        { status: 200, json: { ok: true } },
+        { status: 200, json: { ok: true } },
+      ]);
+
+      const connectOwnedNode = async (inst: GatewayInstance, label: string) => {
+        const node = await connectNode(inst, label);
+        nodeClients.push(node.client);
+        return node;
+      };
+      const nodeAcquisitions = gateways.map((gateway, index) =>
+        connectOwnedNode(gateway, index === 0 ? "node-a" : "node-b"),
+      );
+      acquisitions.push(...nodeAcquisitions);
+      const nodes = await Promise.all(nodeAcquisitions);
+      await Promise.all(
+        gateways.map((gateway, index) => waitForNodeStatus(gateway, nodes[index]!.nodeId)),
+      );
+    },
+  );
+
+  it(
+    "preserves scheduler runtime across a scheduler-disabled Gateway edit",
+    { timeout: E2E_TIMEOUT_MS },
+    async () => {
+      const model = buildMockOpenAiResponsesProvider("http://127.0.0.1:9/v1", "scheduler-canary");
+      const profileId = `${model.providerId}:cron-passive-manager`;
+      const manager = await createOpenClawTestInstance({
+        name: "cron-passive-manager",
+        config: {
+          cron: { enabled: false },
+          plugins: { enabled: false },
+          agents: {
+            defaults: {
+              model: { primary: model.modelRef },
+              models: { [model.modelRef]: { agentRuntime: { id: "openclaw" } } },
+            },
           },
-          { "x-openclaw-token": gwB.hookToken },
-        ),
-      ]);
-      expect(hookResA.status).toBe(200);
-      expect((hookResA.json as { ok?: boolean } | undefined)?.ok).toBe(true);
-      expect(hookResB.status).toBe(200);
-      expect((hookResB.json as { ok?: boolean } | undefined)?.ok).toBe(true);
+          models: {
+            mode: "replace",
+            providers: {
+              [model.providerId]: { ...model.config, request: { allowPrivateNetwork: true } },
+            },
+          },
+        },
+        env: { OPENCLAW_SKIP_CRON: "0" },
+      });
+      let managerClient: GatewayClient | undefined;
+      await runQaGatewayFixture(
+        async () => {
+          // Creation captures a durable account; only the injected offline runner executes it.
+          await manager.state.writeAuthProfiles({
+            version: 1,
+            profiles: {
+              [profileId]: {
+                type: "api_key",
+                provider: model.providerId,
+                key: "synthetic-cron-scheduler-key",
+              },
+            },
+          });
+          await manager.startGateway();
+          managerClient = await connectGatewayStatusClient(manager);
+          const canary = await managerClient.request<{ id: string }>("cron.add", {
+            name: "shared-store canary",
+            enabled: true,
+            schedule: { kind: "every", everyMs: 3_600_000 },
+            sessionTarget: "isolated",
+            wakeMode: "now",
+            payload: {
+              kind: "agentTurn",
+              model: `${model.modelRef}@${profileId}`,
+              message: "run canary",
+              toolsAllow: [],
+            },
+            delivery: { mode: "none" },
+          });
+          const target = await managerClient.request<{ id: string }>("cron.add", {
+            name: "shared-store edit target",
+            enabled: true,
+            schedule: { kind: "cron", expr: "0 6 * * *" },
+            sessionTarget: "main",
+            wakeMode: "now",
+            payload: { kind: "systemEvent", text: "edit target" },
+          });
 
-      const [nodeA, nodeB] = await Promise.all([
-        connectNode(gwA, "node-a"),
-        connectNode(gwB, "node-b"),
-      ]);
-      nodeClients.push(nodeA.client, nodeB.client);
+          await managerClient.request("cron.list", { includeDisabled: true });
 
-      await Promise.all([
-        waitForNodeStatus(gwA, nodeA.nodeId),
-        waitForNodeStatus(gwB, nodeB.nodeId),
-      ]);
+          // Exclusive cron custody requires stopping the Gateway before the offline scheduler.
+          await managerClient.stopAndWait();
+          managerClient = undefined;
+          await manager.stopGateway();
+          const scheduler = spawnSync(
+            process.execPath,
+            [
+              "--import",
+              path.join(process.cwd(), "scripts/tsx.mjs"),
+              "--input-type=module",
+              "--eval",
+              `
+import { CronService } from "./src/cron/service.ts";
+import { resolveCronJobsStorePath } from "./src/cron/store.ts";
+import { toPublicCronJob } from "./src/cron/public-job.ts";
+import { createTestGatewayScheduler } from "./src/test-utils/gateway-scheduler-clock.ts";
+const cron = new CronService({
+  scheduler: createTestGatewayScheduler(),
+  nowMs: () => Date.now(),
+  cronEnabled: true,
+  storePath: resolveCronJobsStorePath(),
+  log: { debug() {}, info() {}, warn() {}, error() {} },
+  enqueueSystemEvent() {},
+  requestHeartbeat() {},
+  async runIsolatedAgentJob() { return { status: "ok", summary: "scheduler canary completed" }; },
+});
+try {
+  await cron.start();
+  const result = await cron.run(process.argv[1], "force");
+  if (!result.ok || !("ran" in result) || !result.ran) throw new Error(JSON.stringify(result));
+  console.log(JSON.stringify(toPublicCronJob(cron.getJob(process.argv[1]))));
+} finally {
+  cron.stop();
+}
+`,
+              canary.id,
+            ],
+            { cwd: process.cwd(), env: manager.env, encoding: "utf8", timeout: E2E_TIMEOUT_MS },
+          );
+          expect(scheduler.stderr).toBe("");
+          expect(
+            scheduler.status,
+            scheduler.error?.message ?? scheduler.signal ?? scheduler.stderr,
+          ).toBe(0);
+          const before = JSON.parse(scheduler.stdout) as {
+            state: { lastRunAtMs?: number; lastStatus?: string };
+          };
+          expect(before.state).toMatchObject({ lastRunAtMs: expect.any(Number), lastStatus: "ok" });
+
+          await manager.startGateway();
+          managerClient = await connectGatewayStatusClient(manager);
+          await managerClient.request("cron.update", {
+            id: target.id,
+            patch: { description: "updated through passive Gateway" },
+          });
+          const after = await managerClient.request<{ state: unknown }>("cron.get", {
+            id: canary.id,
+          });
+          expect(after.state).toEqual(before.state);
+        },
+        () => cleanupGateways([manager], managerClient ? [managerClient] : []),
+      );
+    },
+  );
+  it(
+    "keeps a real node.invoke timeout stable across a gateway wall-clock change",
+    { timeout: E2E_TIMEOUT_MS },
+    async () => {
+      const proofRoot = await mkdtemp(path.join(os.tmpdir(), "openclaw-node-invoke-proof-"));
+      const shiftPath = path.join(proofRoot, "shift");
+      const shiftReadyPath = path.join(proofRoot, "shift-ready");
+      const preloadPath = path.join(proofRoot, "clock-shift.mjs");
+      let node: GatewayClient | undefined;
+      let operator: GatewayClient | undefined;
+      let instance: GatewayInstance | undefined;
+      let responseWork = Promise.resolve();
+      await runQaGatewayFixture(
+        async () => {
+          await writeFile(preloadPath, CLOCK_SHIFT_PRELOAD, "utf8");
+          instance = await createOpenClawTestInstance({
+            name: "node-invoke-clock",
+            gatewayCommandPrefix: [process.execPath, "--import", pathToFileURL(preloadPath).href],
+            env: {
+              NODE_INVOKE_CLOCK_SHIFT_PATH: shiftPath,
+              NODE_INVOKE_CLOCK_SHIFT_READY_PATH: shiftReadyPath,
+              NODE_INVOKE_CLOCK_SHIFT_MS: "1000",
+            },
+          });
+          await instance.startGateway();
+          const nodeIdentity = loadOrCreateDeviceIdentity({
+            path: path.join(
+              instance.homeDir,
+              "proof-clients",
+              "node",
+              "client",
+              "credentials.sqlite",
+            ),
+          });
+          const nodeId = nodeIdentity.deviceId;
+          node = await connectProofClient(instance, {
+            clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
+            clientDisplayName: "real-node-proof",
+            clientVersion: "1.0.0",
+            platform: "ios",
+            mode: GATEWAY_CLIENT_MODES.NODE,
+            role: "node",
+            scopes: [],
+            caps: ["system"],
+            commands: ["system.notify"],
+            deviceIdentity: nodeIdentity,
+            onEvent: (event) => {
+              if (event.event !== "node.invoke.request") {
+                return;
+              }
+              const payload = requireGatewayRecord(event.payload, "node invoke request");
+              expect(payload).toMatchObject({ id: expect.any(String), nodeId });
+              responseWork = responseWork.then(async () => {
+                await writeFile(shiftPath, "shift\n");
+                await waitForFile(shiftReadyPath, AbortSignal.timeout(5_000));
+                await new Promise<void>((resolve) => {
+                  setTimeout(resolve, 50);
+                });
+                await expectDefined(node, "connected proof node").request("node.invoke.result", {
+                  id: payload.id,
+                  nodeId: payload.nodeId,
+                  ok: true,
+                  payloadJSON: JSON.stringify({ captured: true }),
+                });
+              });
+              void responseWork.catch(() => {});
+            },
+          });
+          operator = await connectProofClient(instance, {
+            clientName: GATEWAY_CLIENT_NAMES.CLI,
+            mode: GATEWAY_CLIENT_MODES.CLI,
+            role: "operator",
+            scopes: ["operator.admin", "operator.read", "operator.write", "operator.pairing"],
+            deviceIdentity: loadOrCreateDeviceIdentity({
+              path: path.join(
+                instance.homeDir,
+                "proof-clients",
+                "operator",
+                "client",
+                "credentials.sqlite",
+              ),
+            }),
+          });
+          const pairing = await operator.request<{
+            pending: Array<{ nodeId: string }>;
+            paired: Array<{ nodeId: string; commands?: string[] }>;
+          }>("node.pair.list", {});
+          expect(pairing.pending.find((entry) => entry.nodeId === nodeId)).toBeUndefined();
+          expect(pairing.paired.find((entry) => entry.nodeId === nodeId)?.commands).toEqual([
+            "system.notify",
+          ]);
+          await waitForNodeStatus(instance, nodeId);
+          const startedAt = performance.now();
+          const result = await operator.request(
+            "node.invoke",
+            {
+              nodeId,
+              command: "system.notify",
+              params: { quality: "low" },
+              timeoutMs: 500,
+              idempotencyKey: "real-node-invoke-clock-proof",
+            },
+            { timeoutMs: 5_000 },
+          );
+          const elapsedMs = Math.round(performance.now() - startedAt);
+          expect(result).toMatchObject({ payload: { captured: true } });
+          expect(elapsedMs).toBeGreaterThanOrEqual(50);
+          expect(elapsedMs).toBeLessThan(500);
+          await responseWork;
+        },
+        () => responseWork,
+        async () => {
+          await cleanupGateways(
+            instance ? [instance] : [],
+            [operator, node].filter((client): client is GatewayClient => client !== undefined),
+          );
+          await rm(proofRoot, { recursive: true, force: true });
+        },
+      );
     },
   );
 });

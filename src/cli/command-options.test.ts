@@ -1,71 +1,72 @@
+// Command option tests cover shared CLI option registration and parsing.
 import { Command } from "commander";
 import { describe, expect, it } from "vitest";
-import { inheritOptionFromParent } from "./command-options.js";
+import { hasExplicitOptions, inheritOptionFromParent } from "./command-options.js";
+
+function attachRunCommandAndCaptureInheritedToken(command: Command) {
+  let inherited: string | undefined;
+  command
+    .command("run")
+    .option("--token <token>", "Run token")
+    .action((_opts, childCommand) => {
+      inherited = inheritOptionFromParent<string>(childCommand, "token");
+    });
+  return () => inherited;
+}
+
+describe("hasExplicitOptions", () => {
+  it.each([{ source: "env", expected: false }] as const)(
+    "recognizes only cli option sources ($source)",
+    ({ source, expected }) => {
+      const command = new Command().option("--token <token>", "Token");
+      command.setOptionValueWithSource("token", "test-token", source);
+
+      expect(hasExplicitOptions(command, ["token"])).toBe(expected);
+    },
+  );
+});
 
 describe("inheritOptionFromParent", () => {
-  it("inherits from grandparent when parent does not define the option", async () => {
-    const program = new Command().option("--token <token>", "Root token");
-    const gateway = program.command("gateway");
-    let inherited: string | undefined;
-
-    gateway
+  it("does not override an explicitly negated child value", async () => {
+    const program = new Command();
+    const gateway = program.command("gateway").option("--force", "Force");
+    const run = gateway
       .command("run")
-      .option("--token <token>", "Run token")
-      .action((_opts, command) => {
-        inherited = inheritOptionFromParent<string>(command, "token");
-      });
+      .option("--no-force", "Disable force")
+      .action(() => {});
 
-    await program.parseAsync(["--token", "root-token", "gateway", "run"], { from: "user" });
-    expect(inherited).toBe("root-token");
-  });
+    await program.parseAsync(["gateway", "--force", "run", "--no-force"], {
+      from: "user",
+    });
 
-  it("prefers nearest ancestor value when multiple ancestors set the same option", async () => {
-    const program = new Command().option("--token <token>", "Root token");
-    const gateway = program.command("gateway").option("--token <token>", "Gateway token");
-    let inherited: string | undefined;
-
-    gateway
-      .command("run")
-      .option("--token <token>", "Run token")
-      .action((_opts, command) => {
-        inherited = inheritOptionFromParent<string>(command, "token");
-      });
-
-    await program.parseAsync(
-      ["--token", "root-token", "gateway", "--token", "gateway-token", "run"],
-      { from: "user" },
-    );
-    expect(inherited).toBe("gateway-token");
-  });
-
-  it("does not inherit when the child option was set explicitly", async () => {
-    const program = new Command().option("--token <token>", "Root token");
-    const gateway = program.command("gateway").option("--token <token>", "Gateway token");
-    const run = gateway.command("run").option("--token <token>", "Run token");
-
-    program.setOptionValueWithSource("token", "root-token", "cli");
-    gateway.setOptionValueWithSource("token", "gateway-token", "cli");
-    run.setOptionValueWithSource("token", "run-token", "cli");
-
-    expect(inheritOptionFromParent<string>(run, "token")).toBeUndefined();
+    expect(run.getOptionValue("force")).toBe(false);
+    expect(inheritOptionFromParent<boolean>(run, "force")).toBeUndefined();
   });
 
   it("does not inherit from ancestors beyond the bounded traversal depth", async () => {
     const program = new Command().option("--token <token>", "Root token");
     const level1 = program.command("level1");
     const level2 = level1.command("level2");
-    let inherited: string | undefined;
-
-    level2
-      .command("run")
-      .option("--token <token>", "Run token")
-      .action((_opts, command) => {
-        inherited = inheritOptionFromParent<string>(command, "token");
-      });
+    const getInherited = attachRunCommandAndCaptureInheritedToken(level2);
 
     await program.parseAsync(["--token", "root-token", "level1", "level2", "run"], {
       from: "user",
     });
-    expect(inherited).toBeUndefined();
+    expect(getInherited()).toBeUndefined();
+  });
+
+  it("can restrict inherited values to an explicit CLI source", () => {
+    const gateway = new Command().option("--token <token>", "Gateway token");
+    const run = gateway.command("run").option("--token <token>", "Run token");
+
+    gateway.setOptionValueWithSource("token", "gateway-env-token", "env");
+    expect(inheritOptionFromParent<string>(run, "token", "cli")).toBeUndefined();
+
+    gateway.setOptionValueWithSource("token", "gateway-cli-token", "cli");
+    expect(inheritOptionFromParent<string>(run, "token", "cli")).toBe("gateway-cli-token");
+  });
+
+  it("returns undefined when command is missing", () => {
+    expect(inheritOptionFromParent<string>(undefined, "token")).toBeUndefined();
   });
 });

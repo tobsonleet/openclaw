@@ -1,62 +1,74 @@
-import { createHash } from "node:crypto";
+// Provides safe path helpers for plugin installation targets.
+import fs from "node:fs/promises";
 import path from "node:path";
 
+export {
+  assertCanonicalPathWithinBase,
+  resolveSafeInstallDir,
+  safeDirName,
+  safePathSegmentHashed,
+} from "@openclaw/fs-safe/advanced";
+
+/** Returns the package basename for scoped npm names while preserving plain ids. */
 export function unscopedPackageName(name: string): string {
   const trimmed = name.trim();
-  if (!trimmed) {
-    return trimmed;
-  }
-  return trimmed.includes("/") ? (trimmed.split("/").pop() ?? trimmed) : trimmed;
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1);
 }
 
-export function safeDirName(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) {
-    return trimmed;
+/** Matches a requested install id against either the full package name or unscoped basename. */
+export function packageNameMatchesId(packageName: string, id: string): boolean {
+  const trimmedId = id.trim();
+  if (!trimmedId) {
+    return false;
   }
-  return trimmed.replaceAll("/", "__").replaceAll("\\", "__");
+
+  const trimmedPackageName = packageName.trim();
+  if (!trimmedPackageName) {
+    return false;
+  }
+
+  return trimmedId === trimmedPackageName || trimmedId === unscopedPackageName(trimmedPackageName);
 }
 
-export function safePathSegmentHashed(input: string): string {
-  const trimmed = input.trim();
-  const base = trimmed
-    .replaceAll(/[\\/]/g, "-")
-    .replaceAll(/[^a-zA-Z0-9._-]/g, "-")
-    .replaceAll(/-+/g, "-")
-    .replaceAll(/^-+/g, "")
-    .replaceAll(/-+$/g, "");
+/**
+ * Names every stage, rollback and backup tree the package installer creates beside
+ * installed packages. A killed install can leave one behind; it is never an installed package.
+ */
+export const INSTALL_TRANSACTION_DIR_PREFIX = ".openclaw-install-";
 
-  const normalized = base.length > 0 ? base : "skill";
-  const safe = normalized === "." || normalized === ".." ? "skill" : normalized;
+export const INSTALL_BASE_CHANGED_ERROR_MESSAGE = "install base directory changed during install";
 
-  const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 10);
-
-  if (safe !== trimmed) {
-    const prefix = safe.length > 50 ? safe.slice(0, 50) : safe;
-    return `${prefix}-${hash}`;
+export async function assertInstallBaseStable(params: {
+  installBaseDir: string;
+  expectedRealPath: string;
+}): Promise<void> {
+  const baseStat = await fs.stat(params.installBaseDir);
+  if (!baseStat.isDirectory()) {
+    throw new Error(INSTALL_BASE_CHANGED_ERROR_MESSAGE);
   }
-  if (safe.length > 60) {
-    return `${safe.slice(0, 50)}-${hash}`;
+  const currentRealPath = await fs.realpath(params.installBaseDir);
+  if (currentRealPath !== params.expectedRealPath) {
+    throw new Error(INSTALL_BASE_CHANGED_ERROR_MESSAGE);
   }
-  return safe;
 }
 
-export function resolveSafeInstallDir(params: {
-  baseDir: string;
-  id: string;
-  invalidNameMessage: string;
-}): { ok: true; path: string } | { ok: false; error: string } {
-  const targetDir = path.join(params.baseDir, safeDirName(params.id));
-  const resolvedBase = path.resolve(params.baseDir);
-  const resolvedTarget = path.resolve(targetDir);
-  const relative = path.relative(resolvedBase, resolvedTarget);
+export async function resolveInstallPublishTarget(params: {
+  installBaseDir: string;
+  targetDir: string;
+}): Promise<{ installBaseRealPath: string; canonicalTargetDir: string }> {
+  const installBaseResolved = path.resolve(params.installBaseDir);
+  const targetResolved = path.resolve(params.targetDir);
+  const targetRelativePath = path.relative(installBaseResolved, targetResolved);
   if (
-    !relative ||
-    relative === ".." ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
+    !targetRelativePath ||
+    targetRelativePath === ".." ||
+    targetRelativePath.startsWith(`..${path.sep}`)
   ) {
-    return { ok: false, error: params.invalidNameMessage };
+    throw new Error("invalid install target path");
   }
-  return { ok: true, path: targetDir };
+  const installBaseRealPath = await fs.realpath(params.installBaseDir);
+  return {
+    installBaseRealPath,
+    canonicalTargetDir: path.join(installBaseRealPath, targetRelativePath),
+  };
 }

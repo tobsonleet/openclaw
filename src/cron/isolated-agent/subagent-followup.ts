@@ -1,106 +1,75 @@
-import {
-  countActiveDescendantRuns,
-  listDescendantRunsForRequester,
-} from "../../agents/subagent-registry.js";
-import { readLatestAssistantReply } from "../../agents/tools/agent-step.js";
-import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
-
-const CRON_SUBAGENT_WAIT_POLL_MS = 500;
-const CRON_SUBAGENT_WAIT_MIN_MS = 30_000;
-const CRON_SUBAGENT_FINAL_REPLY_GRACE_MS = 5_000;
-
-export function isLikelyInterimCronMessage(value: string): boolean {
-  const text = value.trim();
-  if (!text) {
-    return true;
-  }
-  const normalized = text.toLowerCase().replace(/\s+/g, " ");
-  const words = normalized.split(" ").filter(Boolean).length;
-  const interimHints = [
-    "on it",
-    "pulling everything together",
-    "give me a few",
-    "give me a few min",
-    "few minutes",
-    "let me compile",
-    "i'll gather",
-    "i will gather",
-    "working on it",
-    "retrying now",
-    "should be about",
-    "should have your summary",
-    "subagent spawned",
-    "spawned a subagent",
-    "it'll auto-announce when done",
-    "it will auto-announce when done",
-    "auto-announce when done",
-    "both subagents are running",
-    "wait for them to report back",
-  ];
-  return words <= 45 && interimHints.some((hint) => normalized.includes(hint));
-}
-
-export function expectsSubagentFollowup(value: string): boolean {
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, " ");
-  if (!normalized) {
-    return false;
-  }
-  const hints = [
-    "subagent spawned",
-    "spawned a subagent",
-    "auto-announce when done",
-    "both subagents are running",
-    "wait for them to report back",
-  ];
-  return hints.some((hint) => normalized.includes(hint));
-}
+import { readLatestAssistantReply, waitForAgentRunsToDrain } from "../../agents/run-wait.js";
+import { readSubagentRunFinalAnswer } from "../../agents/subagents/announce/subagent-announce-output.js";
+import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.types.js";
+import { isRetainedUnendedSubagentRun } from "../../agents/subagents/registry/subagent-run-liveness.js";
+import { bindAgentToolGatewayRequest } from "../../agents/tools/in-process-gateway.js";
+import { sleepWithAbort } from "../../infra/backoff.js";
+import { isFastTestRuntimeEnv } from "../../infra/env.js";
+import { hasUnsettledCronDescendants } from "./delivery-subagent-registry.runtime.js";
+import { listDescendantRunsForRequester } from "./run-subagent-registry.runtime.js";
 
 export async function readDescendantSubagentFallbackReply(params: {
   sessionKey: string;
   runStartedAt: number;
 }): Promise<string | undefined> {
-  const descendants = listDescendantRunsForRequester(params.sessionKey)
-    .filter(
-      (entry) =>
-        typeof entry.endedAt === "number" &&
-        entry.endedAt >= params.runStartedAt &&
-        entry.childSessionKey.trim().length > 0,
-    )
-    .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+  const descendants = (await listDescendantRunsForRequester(params.sessionKey)).filter(
+    (entry) =>
+      typeof entry.execution.endedAt === "number" &&
+      entry.execution.endedAt >= params.runStartedAt &&
+      entry.childSessionKey.trim().length > 0,
+  );
   if (descendants.length === 0) {
     return undefined;
   }
 
-  const latestByChild = new Map<string, (typeof descendants)[number]>();
-  for (const entry of descendants) {
-    const childKey = entry.childSessionKey.trim();
-    if (!childKey) {
-      continue;
-    }
-    const current = latestByChild.get(childKey);
-    if (!current || (entry.endedAt ?? 0) >= (current.endedAt ?? 0)) {
-      latestByChild.set(childKey, entry);
-    }
-  }
-
   const replies: string[] = [];
-  const latestRuns = [...latestByChild.values()]
-    .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0))
+  const latestRuns = descendants
+    .toSorted((a, b) => (a.execution.endedAt ?? 0) - (b.execution.endedAt ?? 0))
     .slice(-4);
   for (const entry of latestRuns) {
-    const reply = (await readLatestAssistantReply({ sessionKey: entry.childSessionKey }))?.trim();
-    if (!reply || reply.toUpperCase() === SILENT_REPLY_TOKEN.toUpperCase()) {
+    const terminalReply = entry.completion?.terminalReply;
+    if (terminalReply?.disposition !== "visible" || !terminalReply.text) {
       continue;
     }
-    replies.push(reply);
+    const answer =
+      terminalReply.text.endsWith("…") && entry.execution.outcome?.status === "ok"
+        ? await readSubagentRunFinalAnswer(entry).catch(() => undefined)
+        : undefined;
+    replies.push(answer?.trim() || terminalReply.text);
   }
-  if (replies.length === 0) {
+  return replies.length ? replies.join("\n\n") : undefined;
+}
+
+export async function waitForDescendantSubagentResult(params: {
+  sessionKey: string;
+  runStartedAt: number;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+}): Promise<{ reply?: string; disposition?: "visible" | "silent" | "empty" } | undefined> {
+  await waitForDescendantSubagentSummary({
+    ...params,
+    observedActiveDescendants: true,
+    awaitParentSynthesis: false,
+  });
+  if (params.abortSignal?.aborted || (await hasUnsettledCronDescendants(params.sessionKey))) {
     return undefined;
   }
-  if (replies.length === 1) {
-    return replies[0];
+  const reply = await readDescendantSubagentFallbackReply(params);
+  if (reply) {
+    return { reply, disposition: "visible" };
   }
-  return replies.join("\n\n");
+  const ended = (await listDescendantRunsForRequester(params.sessionKey)).filter(
+    (entry) =>
+      typeof entry.execution.endedAt === "number" && entry.execution.endedAt >= params.runStartedAt,
+  );
+  const silent =
+    ended.length > 0 &&
+    ended.every(
+      (entry) =>
+        entry.execution.outcome?.status === "ok" &&
+        entry.completion?.terminalReply?.disposition === "silent",
+    );
+  return { disposition: silent ? "silent" : "empty" };
 }
 
 export async function waitForDescendantSubagentSummary(params: {
@@ -108,45 +77,116 @@ export async function waitForDescendantSubagentSummary(params: {
   initialReply?: string;
   timeoutMs: number;
   observedActiveDescendants?: boolean;
+  awaitParentSynthesis?: boolean;
+  abortSignal?: AbortSignal;
 }): Promise<string | undefined> {
-  const initialReply = params.initialReply?.trim();
-  const deadline = Date.now() + Math.max(CRON_SUBAGENT_WAIT_MIN_MS, Math.floor(params.timeoutMs));
-  let sawActiveDescendants = params.observedActiveDescendants === true;
-  let drainedAtMs: number | undefined;
-  while (Date.now() < deadline) {
-    const activeDescendants = countActiveDescendantRuns(params.sessionKey);
-    if (activeDescendants > 0) {
-      sawActiveDescendants = true;
-      drainedAtMs = undefined;
-      await new Promise((resolve) => setTimeout(resolve, CRON_SUBAGENT_WAIT_POLL_MS));
-      continue;
+  const fastTestMode = isFastTestRuntimeEnv();
+  const timings = {
+    waitMinMs: fastTestMode ? 10 : 30_000,
+    finalReplyGraceMs: fastTestMode ? 50 : 5_000,
+    gracePollMs: fastTestMode ? 8 : 200,
+  };
+  const requestGateway = bindAgentToolGatewayRequest({ hostedOnly: true });
+  const initialReply = params.initialReply;
+  const deadline = performance.now() + Math.max(timings.waitMinMs, Math.floor(params.timeoutMs));
+
+  const callGateway: typeof requestGateway = (request) =>
+    requestGateway({
+      ...request,
+      signal: params.abortSignal,
+      timeoutMs: Math.min(request.timeoutMs ?? Infinity, Math.max(1, deadline - performance.now())),
+    });
+
+  const getActiveRuns = async () => {
+    if (params.abortSignal?.aborted) {
+      return [];
     }
-    if (!sawActiveDescendants) {
-      return initialReply;
-    }
-    if (!drainedAtMs) {
-      drainedAtMs = Date.now();
-    }
-    const latest = (await readLatestAssistantReply({ sessionKey: params.sessionKey }))?.trim();
-    if (
-      latest &&
-      latest.toUpperCase() !== SILENT_REPLY_TOKEN.toUpperCase() &&
-      (latest !== initialReply || !isLikelyInterimCronMessage(latest))
-    ) {
-      return latest;
-    }
-    if (Date.now() - drainedAtMs >= CRON_SUBAGENT_FINAL_REPLY_GRACE_MS) {
+    const runs = await listDescendantRunsForRequester(params.sessionKey);
+    return params.abortSignal?.aborted
+      ? []
+      : runs.filter((entry) => isRetainedUnendedSubagentRun(entry));
+  };
+  let initialActiveRuns: SubagentRunRecord[];
+  let sawPendingDescendants: boolean;
+  try {
+    initialActiveRuns = await getActiveRuns();
+    if (params.abortSignal?.aborted) {
       return undefined;
     }
-    await new Promise((resolve) => setTimeout(resolve, CRON_SUBAGENT_WAIT_POLL_MS));
+    sawPendingDescendants =
+      params.observedActiveDescendants === true ||
+      initialActiveRuns.length > 0 ||
+      (await hasUnsettledCronDescendants(params.sessionKey));
+  } catch (error) {
+    if (params.abortSignal?.aborted) {
+      return undefined;
+    }
+    throw error;
   }
-  const latest = (await readLatestAssistantReply({ sessionKey: params.sessionKey }))?.trim();
-  if (
-    latest &&
-    latest.toUpperCase() !== SILENT_REPLY_TOKEN.toUpperCase() &&
-    (latest !== initialReply || !isLikelyInterimCronMessage(latest))
-  ) {
-    return latest;
+
+  if (params.abortSignal?.aborted) {
+    return undefined;
   }
-  return undefined;
+  if (!sawPendingDescendants) {
+    return initialReply;
+  }
+
+  try {
+    const initialParentReply = await readLatestAssistantReply({
+      sessionKey: params.sessionKey,
+      callGateway,
+    });
+    let pendingRunIds = initialActiveRuns.map((entry) => entry.runId);
+    while (performance.now() < deadline && !params.abortSignal?.aborted) {
+      await waitForAgentRunsToDrain({
+        timeoutMs: Math.max(0, deadline - performance.now()),
+        callGateway,
+        initialPendingRunIds: pendingRunIds,
+        getPendingRunIds: async () => (await getActiveRuns()).map((entry) => entry.runId),
+      });
+      if (!(await hasUnsettledCronDescendants(params.sessionKey))) {
+        break;
+      }
+      await sleepWithAbort(
+        Math.min(timings.gracePollMs, Math.max(0, deadline - performance.now())),
+        params.abortSignal,
+      );
+      pendingRunIds = (await getActiveRuns()).map((entry) => entry.runId);
+    }
+    if (
+      params.abortSignal?.aborted ||
+      (await hasUnsettledCronDescendants(params.sessionKey)) ||
+      params.awaitParentSynthesis === false
+    ) {
+      return undefined;
+    }
+
+    const gracePeriodDeadline = Math.min(performance.now() + timings.finalReplyGraceMs, deadline);
+
+    const resolveUsableLatestReply = async () => {
+      const latest = await readLatestAssistantReply({ sessionKey: params.sessionKey, callGateway });
+      if (latest?.trim() && latest !== initialParentReply) {
+        return latest;
+      }
+      return undefined;
+    };
+
+    while (performance.now() < gracePeriodDeadline) {
+      const latest = await resolveUsableLatestReply();
+      if (latest) {
+        return latest;
+      }
+      await sleepWithAbort(
+        Math.min(timings.gracePollMs, gracePeriodDeadline - performance.now()),
+        params.abortSignal,
+      );
+    }
+
+    return await resolveUsableLatestReply();
+  } catch (error) {
+    if (params.abortSignal?.aborted || performance.now() >= deadline) {
+      return undefined;
+    }
+    throw error;
+  }
 }

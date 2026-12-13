@@ -1,18 +1,20 @@
-export type CronConfig = {
-  enabled?: boolean;
-  store?: string;
-  maxConcurrentRuns?: number;
-  /**
-   * Deprecated legacy fallback webhook URL used only for stored jobs with notify=true.
-   * Prefer per-job delivery.mode="webhook" with delivery.to.
-   */
-  webhook?: string;
-  /** Bearer token for cron webhook POST delivery. */
-  webhookToken?: string;
-  /**
-   * How long to retain completed cron run sessions before automatic pruning.
-   * Accepts a duration string (e.g. "24h", "7d", "1h30m") or `false` to disable pruning.
-   * Default: "24h".
-   */
-  sessionRetention?: string | false;
+import type { z } from "zod";
+import type { SecretInput } from "./types.secrets.js";
+import type { SsrFPolicyConfig } from "./types.ssrf.js";
+import type { OpenClawSchemaShape } from "./zod-schema.root-shape.js";
+
+type CronSchemaInput = NonNullable<z.input<typeof OpenClawSchemaShape.cron>>;
+
+export type CronFailureAlertConfig = NonNullable<CronSchemaInput["failureAlert"]>;
+
+export type CronFailureDestinationConfig = Pick<
+  CronFailureAlertConfig,
+  "channel" | "to" | "threadId" | "accountId" | "mode"
+>;
+
+export type CronDefaultDeliveryDestinationConfig = NonNullable<CronSchemaInput["delivery"]>;
+
+export type CronConfig = Omit<CronSchemaInput, "webhookToken" | "webhookSsrfPolicy"> & {
+  webhookToken?: SecretInput;
+  webhookSsrfPolicy?: SsrFPolicyConfig;
 };

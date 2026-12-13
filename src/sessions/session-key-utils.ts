@@ -1,28 +1,58 @@
-export type ParsedAgentSessionKey = {
-  agentId: string;
-  rest: string;
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { parseAgentSessionKey } from "@openclaw/session-url-contract/session-key-normalization";
+
+export {
+  matrixDmThreadEventId,
+  normalizeSessionKeyPreservingOpaquePeerIds,
+  normalizeSessionPeerId,
+  parseAgentSessionKey,
+  requiresFoldedSessionKeyAliasProof,
+} from "@openclaw/session-url-contract/session-key-normalization";
+export type { ParsedAgentSessionKey } from "@openclaw/session-url-contract";
+
+export type ParsedThreadSessionSuffix = {
+  baseSessionKey: string | undefined;
+  threadId: string | undefined;
 };
 
-export function parseAgentSessionKey(
-  sessionKey: string | undefined | null,
-): ParsedAgentSessionKey | null {
-  const raw = (sessionKey ?? "").trim();
-  if (!raw) {
-    return null;
+type ParsedSessionDeliveryRoute = {
+  accountId?: string;
+  channel: string;
+  peerId: string;
+  peerKind: "channel" | "direct" | "dm" | "group";
+  threadId?: string;
+};
+
+type ParsedCronRunScopeSuffix = {
+  baseSessionKey: string | undefined;
+  runId: string | undefined;
+};
+
+export type RawSessionConversationRef = {
+  channel: string;
+  kind: "group" | "channel";
+  rawId: string;
+  prefix: string;
+};
+
+export const DREAMING_NARRATIVE_RUN_PREFIX = "dreaming-narrative-";
+
+export function isDreamingNarrativeSessionStoreKey(sessionKey: string): boolean {
+  const trimmed = sessionKey.trim();
+  if (!trimmed) {
+    return false;
   }
-  const parts = raw.split(":").filter(Boolean);
-  if (parts.length < 3) {
-    return null;
+  const firstSeparator = trimmed.indexOf(":");
+  if (firstSeparator < 0) {
+    return trimmed.startsWith(DREAMING_NARRATIVE_RUN_PREFIX);
   }
-  if (parts[0] !== "agent") {
-    return null;
-  }
-  const agentId = parts[1]?.trim();
-  const rest = parts.slice(2).join(":");
-  if (!agentId || !rest) {
-    return null;
-  }
-  return { agentId, rest };
+  const secondSeparator = trimmed.indexOf(":", firstSeparator + 1);
+  const sessionSegment = secondSeparator < 0 ? trimmed : trimmed.slice(secondSeparator + 1);
+  return sessionSegment.startsWith(DREAMING_NARRATIVE_RUN_PREFIX);
 }
 
 export function isCronRunSessionKey(sessionKey: string | undefined | null): boolean {
@@ -30,7 +60,26 @@ export function isCronRunSessionKey(sessionKey: string | undefined | null): bool
   if (!parsed) {
     return false;
   }
-  return /^cron:[^:]+:run:[^:]+$/.test(parsed.rest);
+  return /^cron:[^:]+:run:[^:]+(?::|$)/.test(parsed.rest);
+}
+
+export function parseCronRunScopeSuffix(
+  sessionKey: string | undefined | null,
+): ParsedCronRunScopeSuffix {
+  const raw = normalizeOptionalString(sessionKey);
+  if (!raw) {
+    return { baseSessionKey: undefined, runId: undefined };
+  }
+  const parsed = parseAgentSessionKey(raw);
+  if (!parsed || !/^cron:[^:]+:run:[^:]+$/.test(parsed.rest)) {
+    return { baseSessionKey: raw, runId: undefined };
+  }
+  const runMarker = ":run:";
+  const markerIndex = raw.toLowerCase().lastIndexOf(runMarker);
+  return {
+    baseSessionKey: raw.slice(0, markerIndex),
+    runId: raw.slice(markerIndex + runMarker.length),
+  };
 }
 
 export function isCronSessionKey(sessionKey: string | undefined | null): boolean {
@@ -38,62 +87,156 @@ export function isCronSessionKey(sessionKey: string | undefined | null): boolean
   if (!parsed) {
     return false;
   }
-  return parsed.rest.toLowerCase().startsWith("cron:");
+  return normalizeOptionalLowercaseString(parsed.rest)?.startsWith("cron:") === true;
+}
+
+function hasSessionKeyPrefix(sessionKey: string | undefined | null, prefix: string): boolean {
+  const raw = normalizeOptionalString(sessionKey);
+  if (!raw) {
+    return false;
+  }
+  return (
+    raw.toLowerCase().startsWith(prefix) ||
+    normalizeOptionalLowercaseString(parseAgentSessionKey(raw)?.rest)?.startsWith(prefix) === true
+  );
 }
 
 export function isSubagentSessionKey(sessionKey: string | undefined | null): boolean {
-  const raw = (sessionKey ?? "").trim();
-  if (!raw) {
-    return false;
-  }
-  if (raw.toLowerCase().startsWith("subagent:")) {
-    return true;
-  }
-  const parsed = parseAgentSessionKey(raw);
-  return Boolean((parsed?.rest ?? "").toLowerCase().startsWith("subagent:"));
+  return hasSessionKeyPrefix(sessionKey, "subagent:");
+}
+
+export function isDashboardSessionKey(sessionKey: string | undefined | null): boolean {
+  return hasSessionKeyPrefix(sessionKey, "dashboard:");
+}
+
+export function isOneShotRunSessionKey(sessionKey: string | undefined | null): boolean {
+  return isCronRunSessionKey(sessionKey) || isSubagentSessionKey(sessionKey);
 }
 
 export function getSubagentDepth(sessionKey: string | undefined | null): number {
-  const raw = (sessionKey ?? "").trim().toLowerCase();
+  const raw = normalizeOptionalLowercaseString(sessionKey);
   if (!raw) {
     return 0;
   }
-  return raw.split(":subagent:").length - 1;
+
+  const scoped = parseAgentSessionKey(raw)?.rest ?? raw;
+  const normalized = scoped.toLowerCase();
+  const matches = normalized.match(/(^|:)subagent:/g);
+  return matches?.length ?? 0;
 }
 
 export function isAcpSessionKey(sessionKey: string | undefined | null): boolean {
-  const raw = (sessionKey ?? "").trim();
-  if (!raw) {
-    return false;
-  }
-  const normalized = raw.toLowerCase();
-  if (normalized.startsWith("acp:")) {
-    return true;
-  }
-  const parsed = parseAgentSessionKey(raw);
-  return Boolean((parsed?.rest ?? "").toLowerCase().startsWith("acp:"));
+  return hasSessionKeyPrefix(sessionKey, "acp:");
 }
 
-const THREAD_SESSION_MARKERS = [":thread:", ":topic:"];
-
-export function resolveThreadParentSessionKey(
+export function resolveSessionDispatchKind(
   sessionKey: string | undefined | null,
-): string | null {
-  const raw = (sessionKey ?? "").trim();
+  entry?: { acp?: unknown },
+): "agent" | "acp" {
+  return entry?.acp || isAcpSessionKey(sessionKey) ? "acp" : "agent";
+}
+
+export function parseThreadSessionSuffix(
+  sessionKey: string | undefined | null,
+): ParsedThreadSessionSuffix {
+  const raw = normalizeOptionalString(sessionKey);
+  if (!raw) {
+    return { baseSessionKey: undefined, threadId: undefined };
+  }
+
+  const lowerRaw = normalizeLowercaseStringOrEmpty(raw);
+  const marker = ":thread:";
+  const markerIndex = lowerRaw.lastIndexOf(marker);
+
+  const baseSessionKey = markerIndex === -1 ? raw : raw.slice(0, markerIndex);
+  const threadIdRaw = markerIndex === -1 ? undefined : raw.slice(markerIndex + marker.length);
+  const threadId = normalizeOptionalString(threadIdRaw);
+
+  return { baseSessionKey, threadId };
+}
+
+const SESSION_DELIVERY_PEER_KINDS = new Set<ParsedSessionDeliveryRoute["peerKind"]>([
+  "channel",
+  "direct",
+  "dm",
+  "group",
+]);
+
+export function parseSessionDeliveryRoute(
+  sessionKey: string | undefined | null,
+): ParsedSessionDeliveryRoute | null {
+  const parsedThread = parseThreadSessionSuffix(sessionKey);
+  const parsed = parseAgentSessionKey(parsedThread.baseSessionKey ?? sessionKey);
+  if (!parsed) {
+    return null;
+  }
+  const parts = parsed.rest.split(":");
+  if (parts[0] === "agent" || parts.length < 3) {
+    return null;
+  }
+  const channel = normalizeOptionalLowercaseString(parts[0]);
+  if (!channel) {
+    return null;
+  }
+
+  if (parts.length >= 4 && (parts[2] === "direct" || parts[2] === "dm")) {
+    const accountId = normalizeOptionalString(parts[1]);
+    const firstPeerIdSegment = normalizeOptionalString(parts[3]);
+    const peerId = normalizeOptionalString(parts.slice(3).join(":"));
+    if (!accountId || !firstPeerIdSegment || !peerId) {
+      return null;
+    }
+    return {
+      accountId,
+      channel,
+      peerId,
+      peerKind: parts[2],
+      threadId: parsedThread.threadId,
+    };
+  }
+
+  const peerKind = parts[1] as ParsedSessionDeliveryRoute["peerKind"] | undefined;
+  const firstPeerIdSegment = normalizeOptionalString(parts[2]);
+  const peerId = normalizeOptionalString(parts.slice(2).join(":"));
+  if (!peerKind || !SESSION_DELIVERY_PEER_KINDS.has(peerKind) || !firstPeerIdSegment || !peerId) {
+    return null;
+  }
+  return { channel, peerId, peerKind, threadId: parsedThread.threadId };
+}
+
+export function parseRawSessionConversationRef(
+  sessionKey: string | undefined | null,
+): RawSessionConversationRef | null {
+  const raw = normalizeOptionalString(sessionKey);
   if (!raw) {
     return null;
   }
-  const normalized = raw.toLowerCase();
-  let idx = -1;
-  for (const marker of THREAD_SESSION_MARKERS) {
-    const candidate = normalized.lastIndexOf(marker);
-    if (candidate > idx) {
-      idx = candidate;
-    }
-  }
-  if (idx <= 0) {
+
+  const rawParts = raw.split(":");
+  const hasAgentWrapper = normalizeOptionalLowercaseString(rawParts[0]) === "agent";
+  if (hasAgentWrapper && (!normalizeOptionalString(rawParts[1]) || rawParts.length < 3)) {
     return null;
   }
-  const parent = raw.slice(0, idx).trim();
-  return parent ? parent : null;
+  const bodyStartIndex = hasAgentWrapper ? 2 : 0;
+  const parts = rawParts.slice(bodyStartIndex);
+  if (normalizeOptionalLowercaseString(parts[0]) === "agent") {
+    return null;
+  }
+  if (parts.length < 3 || !normalizeOptionalString(parts[2])) {
+    return null;
+  }
+
+  const channel = normalizeOptionalLowercaseString(parts[0]);
+  const kind = normalizeOptionalLowercaseString(parts[1]);
+  if (!channel || (kind !== "group" && kind !== "channel")) {
+    return null;
+  }
+
+  const rawId = normalizeOptionalString(parts.slice(2).join(":"));
+  const prefix = normalizeOptionalString(rawParts.slice(0, bodyStartIndex + 2).join(":"));
+  if (!rawId || !prefix) {
+    return null;
+  }
+
+  return { channel, kind, rawId, prefix };
 }

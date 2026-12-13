@@ -1,435 +1,410 @@
-import { createRequire } from "node:module";
-import { resolveEffectiveMessagesConfig, resolveHumanDelayConfig } from "../../agents/identity.js";
-import { createMemoryGetTool, createMemorySearchTool } from "../../agents/tools/memory-tool.js";
-import { handleSlackAction } from "../../agents/tools/slack-actions.js";
+import { resolveSessionAgentId } from "../../agents/agent-scope.js";
+import { resolveSandboxRuntimeStatus } from "../../agents/sandbox/runtime-status.js";
+import { resolveSandboxWorkspaceAuthority } from "../../agents/sandbox/workspace-authority.js";
+import { withPreparedSessionCapabilityRead } from "../../agents/subagents/spawn/subagent-session-store.js";
+import { recordToolSkillUse } from "../../agents/tool-skill-use-scope.js";
+import { enqueueSessionEventForHost } from "../../auto-reply/reply/session-event-handoff.js";
+import { runWithLocalStateOwner } from "../../cli/local-state-owner.js";
+import { captureMemoryExactSessionReader } from "../../config/sessions/session-accessor.memory-exact-read.js";
+import { onAgentEvent } from "../../infra/agent-events.js";
+import { onApprovalDecision } from "../../infra/approval-decision-events.js";
 import {
-  chunkByNewline,
-  chunkMarkdownText,
-  chunkMarkdownTextWithMode,
-  chunkText,
-  chunkTextWithMode,
-  resolveChunkMode,
-  resolveTextChunkLimit,
-} from "../../auto-reply/chunk.js";
+  listImageGenerationProviders,
+  listMusicGenerationProviders,
+  listVideoGenerationProviders,
+} from "../../media-generation/registry.js";
+import { RequestScopedSubagentRuntimeError } from "../../plugin-sdk/error-runtime.js";
+import { onSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
 import {
-  hasControlCommand,
-  isControlCommandMessage,
-  shouldComputeCommandAuthorized,
-} from "../../auto-reply/command-detection.js";
-import { shouldHandleTextCommands } from "../../auto-reply/commands-registry.js";
+  createLazyRuntimeMethodBinder,
+  createLazyRuntimeModule,
+} from "../../shared/lazy-runtime.js";
+import { VERSION } from "../../version.js";
 import {
-  formatAgentEnvelope,
-  formatInboundEnvelope,
-  resolveEnvelopeFormatOptions,
-} from "../../auto-reply/envelope.js";
+  listWebSearchProviders,
+  listWebSearchProvidersAsync,
+  runWebSearch,
+} from "../../web-search/runtime.js";
 import {
-  createInboundDebouncer,
-  resolveInboundDebounceMs,
-} from "../../auto-reply/inbound-debounce.js";
-import { dispatchReplyFromConfig } from "../../auto-reply/reply/dispatch-from-config.js";
-import { finalizeInboundContext } from "../../auto-reply/reply/inbound-context.js";
-import {
-  buildMentionRegexes,
-  matchesMentionPatterns,
-  matchesMentionWithExplicit,
-} from "../../auto-reply/reply/mentions.js";
-import { dispatchReplyWithBufferedBlockDispatcher } from "../../auto-reply/reply/provider-dispatcher.js";
-import { createReplyDispatcherWithTyping } from "../../auto-reply/reply/reply-dispatcher.js";
-import { removeAckReactionAfterReply, shouldAckReaction } from "../../channels/ack-reactions.js";
-import { resolveCommandAuthorizedFromAuthorizers } from "../../channels/command-gating.js";
-import { discordMessageActions } from "../../channels/plugins/actions/discord.js";
-import { signalMessageActions } from "../../channels/plugins/actions/signal.js";
-import { telegramMessageActions } from "../../channels/plugins/actions/telegram.js";
-import { createWhatsAppLoginTool } from "../../channels/plugins/agent-tools/whatsapp-login.js";
-import { recordInboundSession } from "../../channels/session.js";
-import { registerMemoryCli } from "../../cli/memory-cli.js";
-import { loadConfig, writeConfigFile } from "../../config/config.js";
-import {
-  resolveChannelGroupPolicy,
-  resolveChannelGroupRequireMention,
-} from "../../config/group-policy.js";
-import { resolveMarkdownTableMode } from "../../config/markdown-tables.js";
-import { resolveStateDir } from "../../config/paths.js";
-import {
-  readSessionUpdatedAt,
-  recordSessionMetaFromInbound,
-  resolveStorePath,
-  updateLastRoute,
-} from "../../config/sessions.js";
-import { auditDiscordChannelPermissions } from "../../discord/audit.js";
-import {
-  listDiscordDirectoryGroupsLive,
-  listDiscordDirectoryPeersLive,
-} from "../../discord/directory-live.js";
-import { monitorDiscordProvider } from "../../discord/monitor.js";
-import { probeDiscord } from "../../discord/probe.js";
-import { resolveDiscordChannelAllowlist } from "../../discord/resolve-channels.js";
-import { resolveDiscordUserAllowlist } from "../../discord/resolve-users.js";
-import { sendMessageDiscord, sendPollDiscord } from "../../discord/send.js";
-import { shouldLogVerbose } from "../../globals.js";
-import { monitorIMessageProvider } from "../../imessage/monitor.js";
-import { probeIMessage } from "../../imessage/probe.js";
-import { sendMessageIMessage } from "../../imessage/send.js";
-import { getChannelActivity, recordChannelActivity } from "../../infra/channel-activity.js";
-import { enqueueSystemEvent } from "../../infra/system-events.js";
-import {
-  listLineAccountIds,
-  normalizeAccountId as normalizeLineAccountId,
-  resolveDefaultLineAccountId,
-  resolveLineAccount,
-} from "../../line/accounts.js";
-import { monitorLineProvider } from "../../line/monitor.js";
-import { probeLineBot } from "../../line/probe.js";
-import {
-  createQuickReplyItems,
-  pushMessageLine,
-  pushMessagesLine,
-  pushFlexMessage,
-  pushTemplateMessage,
-  pushLocationMessage,
-  pushTextMessageWithQuickReplies,
-  sendMessageLine,
-} from "../../line/send.js";
-import { buildTemplateMessageFromPayload } from "../../line/template-messages.js";
-import { getChildLogger } from "../../logging.js";
-import { normalizeLogLevel } from "../../logging/levels.js";
-import { convertMarkdownTables } from "../../markdown/tables.js";
-import { isVoiceCompatibleAudio } from "../../media/audio.js";
-import { mediaKindFromMime } from "../../media/constants.js";
-import { fetchRemoteMedia } from "../../media/fetch.js";
-import { getImageMetadata, resizeToJpeg } from "../../media/image-ops.js";
-import { detectMime } from "../../media/mime.js";
-import { saveMediaBuffer } from "../../media/store.js";
-import { buildPairingReply } from "../../pairing/pairing-messages.js";
-import {
-  readChannelAllowFromStore,
-  upsertChannelPairingRequest,
-} from "../../pairing/pairing-store.js";
-import { runCommandWithTimeout } from "../../process/exec.js";
-import { resolveAgentRoute } from "../../routing/resolve-route.js";
-import { monitorSignalProvider } from "../../signal/index.js";
-import { probeSignal } from "../../signal/probe.js";
-import { sendMessageSignal } from "../../signal/send.js";
-import {
-  listSlackDirectoryGroupsLive,
-  listSlackDirectoryPeersLive,
-} from "../../slack/directory-live.js";
-import { monitorSlackProvider } from "../../slack/index.js";
-import { probeSlack } from "../../slack/probe.js";
-import { resolveSlackChannelAllowlist } from "../../slack/resolve-channels.js";
-import { resolveSlackUserAllowlist } from "../../slack/resolve-users.js";
-import { sendMessageSlack } from "../../slack/send.js";
-import {
-  auditTelegramGroupMembership,
-  collectTelegramUnmentionedGroupIds,
-} from "../../telegram/audit.js";
-import { monitorTelegramProvider } from "../../telegram/monitor.js";
-import { probeTelegram } from "../../telegram/probe.js";
-import { sendMessageTelegram, sendPollTelegram } from "../../telegram/send.js";
-import { resolveTelegramToken } from "../../telegram/token.js";
-import { textToSpeechTelephony } from "../../tts/tts.js";
-import { getActiveWebListener } from "../../web/active-listener.js";
-import {
-  getWebAuthAgeMs,
-  logoutWeb,
-  logWebSelfId,
-  readWebSelfId,
-  webAuthExists,
-} from "../../web/auth-store.js";
-import { loadWebMedia } from "../../web/media.js";
-import { formatNativeDependencyHint } from "./native-deps.js";
-import type { PluginRuntime } from "./types.js";
+  resolveNativePluginModelAuth,
+  resolveNativePluginModelConfig,
+} from "../loader-runtime-load.js";
+import { warnPluginSdkDeprecation } from "../sdk-deprecation.js";
+import { getInProcessGatewayRequestContext } from "./gateway-request-scope.js";
+import { createRuntimeAgent } from "./runtime-agent.js";
+import { createRuntimeBase } from "./runtime-base.js";
+import { createRuntimeChannel } from "./runtime-channel.js";
+import { createRuntimeLogging } from "./runtime-logging.js";
+import { createRuntimeMedia } from "./runtime-media.js";
+import { subscribeRuntimeSessionChanges } from "./session-changes.js";
+import type { PluginRuntimeFactory, PluginRuntime } from "./types.js";
 
-let cachedVersion: string | null = null;
+// The host loader resolves this synchronous operation only when a plugin enqueues a turn.
+export { enqueueSessionEventForHost };
 
-function resolveVersion(): string {
-  if (cachedVersion) {
-    return cachedVersion;
-  }
-  try {
-    const require = createRequire(import.meta.url);
-    const pkg = require("../../../package.json") as { version?: string };
-    cachedVersion = pkg.version ?? "unknown";
-    return cachedVersion;
-  } catch {
-    cachedVersion = "unknown";
-    return cachedVersion;
-  }
-}
+const loadTtsRuntime = createLazyRuntimeModule(() => import("../../tts/tts.js"));
+const loadTtsRequestRuntime = createLazyRuntimeModule(() => import("../../tts/tts-request.js"));
+const loadMediaUnderstandingRuntime = createLazyRuntimeModule(
+  () => import("../../media-understanding/runtime.js"),
+);
+const loadGatewayPluginRuntime = createLazyRuntimeModule(
+  () => import("../../gateway/server-plugins.js"),
+);
 
-const sendMessageWhatsAppLazy: PluginRuntime["channel"]["whatsapp"]["sendMessageWhatsApp"] = async (
-  ...args
-) => {
-  const { sendMessageWhatsApp } = await loadWebOutbound();
-  return sendMessageWhatsApp(...args);
-};
-
-const sendPollWhatsAppLazy: PluginRuntime["channel"]["whatsapp"]["sendPollWhatsApp"] = async (
-  ...args
-) => {
-  const { sendPollWhatsApp } = await loadWebOutbound();
-  return sendPollWhatsApp(...args);
-};
-
-const loginWebLazy: PluginRuntime["channel"]["whatsapp"]["loginWeb"] = async (...args) => {
-  const { loginWeb } = await loadWebLogin();
-  return loginWeb(...args);
-};
-
-const startWebLoginWithQrLazy: PluginRuntime["channel"]["whatsapp"]["startWebLoginWithQr"] = async (
-  ...args
-) => {
-  const { startWebLoginWithQr } = await loadWebLoginQr();
-  return startWebLoginWithQr(...args);
-};
-
-const waitForWebLoginLazy: PluginRuntime["channel"]["whatsapp"]["waitForWebLogin"] = async (
-  ...args
-) => {
-  const { waitForWebLogin } = await loadWebLoginQr();
-  return waitForWebLogin(...args);
-};
-
-const monitorWebChannelLazy: PluginRuntime["channel"]["whatsapp"]["monitorWebChannel"] = async (
-  ...args
-) => {
-  const { monitorWebChannel } = await loadWebChannel();
-  return monitorWebChannel(...args);
-};
-
-const handleWhatsAppActionLazy: PluginRuntime["channel"]["whatsapp"]["handleWhatsAppAction"] =
-  async (...args) => {
-    const { handleWhatsAppAction } = await loadWhatsAppActions();
-    return handleWhatsAppAction(...args);
-  };
-
-let webOutboundPromise: Promise<typeof import("../../web/outbound.js")> | null = null;
-let webLoginPromise: Promise<typeof import("../../web/login.js")> | null = null;
-let webLoginQrPromise: Promise<typeof import("../../web/login-qr.js")> | null = null;
-let webChannelPromise: Promise<typeof import("../../channels/web/index.js")> | null = null;
-let whatsappActionsPromise: Promise<
-  typeof import("../../agents/tools/whatsapp-actions.js")
-> | null = null;
-
-function loadWebOutbound() {
-  webOutboundPromise ??= import("../../web/outbound.js");
-  return webOutboundPromise;
-}
-
-function loadWebLogin() {
-  webLoginPromise ??= import("../../web/login.js");
-  return webLoginPromise;
-}
-
-function loadWebLoginQr() {
-  webLoginQrPromise ??= import("../../web/login-qr.js");
-  return webLoginQrPromise;
-}
-
-function loadWebChannel() {
-  webChannelPromise ??= import("../../channels/web/index.js");
-  return webChannelPromise;
-}
-
-function loadWhatsAppActions() {
-  whatsappActionsPromise ??= import("../../agents/tools/whatsapp-actions.js");
-  return whatsappActionsPromise;
-}
-
-export function createPluginRuntime(): PluginRuntime {
+function createRuntimeGateway(): PluginRuntime["gateway"] {
   return {
-    version: resolveVersion(),
-    config: {
-      loadConfig,
-      writeConfigFile,
+    isAvailable: async () => Boolean(getInProcessGatewayRequestContext()),
+    request: async (method, params, options) => {
+      const runtime = await loadGatewayPluginRuntime();
+      return runtime.dispatchTrustedPluginGatewayMethod(method, params, options);
     },
-    system: {
-      enqueueSystemEvent,
-      runCommandWithTimeout,
-      formatNativeDependencyHint,
+    openPluginPanel: async (params) =>
+      (await loadGatewayPluginRuntime()).openPluginPanelForRequester(params),
+    readSessionFacts: async (params) =>
+      (await loadGatewayPluginRuntime()).readTrustedPluginSessionFacts(params),
+    withSessionFacts: async (select, run) =>
+      (await loadGatewayPluginRuntime()).withTrustedPluginSessionFacts(select, run),
+    notifyPage: async (params) => (await loadGatewayPluginRuntime()).notifyPluginPage(params),
+    appendAgentMessage: async (params) =>
+      (await loadGatewayPluginRuntime()).appendTrustedPluginAgentMessage(params),
+    subscribeSessionChanges: subscribeRuntimeSessionChanges,
+    withUserProfileIdentity: async (params, run) => {
+      const captured = {
+        profileId: params.profileId,
+        emails: params.emails.slice(),
+        githubAccountIds:
+          params.githubAccountIds === undefined ? undefined : params.githubAccountIds.slice(),
+      };
+      const runtime = await loadGatewayPluginRuntime();
+      return runtime.withTrustedPluginUserProfileIdentity(captured, run);
     },
-    media: {
-      loadWebMedia,
-      detectMime,
-      mediaKindFromMime,
-      isVoiceCompatibleAudio,
-      getImageMetadata,
-      resizeToJpeg,
+    resolveGitHubAccount: async ({ login, signal }) =>
+      (await loadGatewayPluginRuntime()).resolveTrustedPluginGitHubAccount({ login, signal }),
+  };
+}
+
+function createRuntimeTts(): PluginRuntime["tts"] {
+  const bindTtsRuntime = createLazyRuntimeMethodBinder(loadTtsRuntime);
+  const bindTtsRequestRuntime = createLazyRuntimeMethodBinder(loadTtsRequestRuntime);
+  return {
+    buildSystemPromptHintAsync: bindTtsRuntime((runtime) => runtime.buildTtsSystemPromptHintAsync),
+    prepareTtsRequest: bindTtsRequestRuntime((runtime) => runtime.prepareTtsRequest),
+    textToSpeech: bindTtsRuntime((runtime) => runtime.textToSpeech),
+    textToSpeechStream: bindTtsRuntime((runtime) => runtime.textToSpeechStream),
+    textToSpeechTelephony: bindTtsRuntime((runtime) => runtime.textToSpeechTelephony),
+    listVoices: bindTtsRuntime((runtime) => runtime.listSpeechVoices),
+  };
+}
+
+function createRuntimeMediaUnderstandingFacade(): PluginRuntime["mediaUnderstanding"] {
+  const bindMediaUnderstandingRuntime = createLazyRuntimeMethodBinder(
+    loadMediaUnderstandingRuntime,
+  );
+  return {
+    resolveAudioInputBudget: bindMediaUnderstandingRuntime(
+      (runtime) => runtime.resolveAudioInputBudget,
+    ),
+    runFile: bindMediaUnderstandingRuntime((runtime) => runtime.runMediaUnderstandingFile),
+    describeImageFile: bindMediaUnderstandingRuntime((runtime) => runtime.describeImageFile),
+    describeImageFileWithModel: bindMediaUnderstandingRuntime(
+      (runtime) => runtime.describeImageFileWithModel,
+    ),
+    extractStructuredWithModel: bindMediaUnderstandingRuntime(
+      (runtime) => runtime.extractStructuredWithModel,
+    ),
+    describeVideoFile: bindMediaUnderstandingRuntime((runtime) => runtime.describeVideoFile),
+    transcribeAudioFile: bindMediaUnderstandingRuntime((runtime) => runtime.transcribeAudioFile),
+  };
+}
+
+function createUnavailableSubagentRuntime(): PluginRuntime["subagent"] {
+  const unavailable = () => {
+    throw new RequestScopedSubagentRuntimeError();
+  };
+  return {
+    complete: unavailable,
+    forkSession: unavailable,
+    runForkedTurn: unavailable,
+    run: unavailable,
+    waitForRun: unavailable,
+    getSessionMessages: unavailable,
+    deleteSession: unavailable,
+  };
+}
+
+function createUnavailableNodesRuntime(): PluginRuntime["nodes"] {
+  const unavailable = () => {
+    throw new Error("Plugin node runtime is only available inside the Gateway.");
+  };
+  return {
+    list: unavailable,
+    invoke: unavailable,
+    openDuplex: unavailable,
+  };
+}
+
+function createRuntimeWorktrees(): PluginRuntime["worktrees"] {
+  const loadService = () => import("../../agents/worktrees/service.js");
+  return {
+    async resolveCheckoutRoot(params) {
+      const { findGitCheckoutRoot } = await import("../../agents/worktrees/git.js");
+      return (await findGitCheckoutRoot(params.path)) ?? undefined;
     },
-    tts: {
-      textToSpeechTelephony,
+    async hasSelfContainedCheckoutMetadata(params) {
+      const { hasSelfContainedGitMetadata } = await import("../../agents/worktrees/git.js");
+      return await hasSelfContainedGitMetadata(params.path);
     },
-    tools: {
-      createMemoryGetTool,
-      createMemorySearchTool,
-      registerMemoryCli,
+    async create(params) {
+      return runWithLocalStateOwner({
+        method: "worktrees.create",
+        params: {},
+        target: params.repoRoot,
+        onForeignOwner: "refuse",
+        runLocal: async ({ env, config, signal, assertCurrent }) => {
+          const { ManagedWorktreeService } = await loadService();
+          const commitGuard = () => {
+            assertCurrent();
+            params.commitGuard?.();
+          };
+          commitGuard();
+          const service = new ManagedWorktreeService({ env, getConfig: () => config });
+          const record = await service.create({ ...params, signal, commitGuard });
+          commitGuard();
+          await service.acquire(record.id, { signal, commitGuard });
+          return { id: record.id, path: record.path, branch: record.branch };
+        },
+      });
     },
-    channel: {
-      text: {
-        chunkByNewline,
-        chunkMarkdownText,
-        chunkMarkdownTextWithMode,
-        chunkText,
-        chunkTextWithMode,
-        resolveChunkMode,
-        resolveTextChunkLimit,
-        hasControlCommand,
-        resolveMarkdownTableMode,
-        convertMarkdownTables,
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher,
-        createReplyDispatcherWithTyping,
-        resolveEffectiveMessagesConfig,
-        resolveHumanDelayConfig,
-        dispatchReplyFromConfig,
-        finalizeInboundContext,
-        formatAgentEnvelope,
-        /** @deprecated Prefer `BodyForAgent` + structured user-context blocks (do not build plaintext envelopes for prompts). */
-        formatInboundEnvelope,
-        resolveEnvelopeFormatOptions,
-      },
-      routing: {
-        resolveAgentRoute,
-      },
-      pairing: {
-        buildPairingReply,
-        readAllowFromStore: readChannelAllowFromStore,
-        upsertPairingRequest: upsertChannelPairingRequest,
-      },
-      media: {
-        fetchRemoteMedia,
-        saveMediaBuffer,
-      },
-      activity: {
-        record: recordChannelActivity,
-        get: getChannelActivity,
-      },
-      session: {
-        resolveStorePath,
-        readSessionUpdatedAt,
-        recordSessionMetaFromInbound,
-        recordInboundSession,
-        updateLastRoute,
-      },
-      mentions: {
-        buildMentionRegexes,
-        matchesMentionPatterns,
-        matchesMentionWithExplicit,
-      },
-      reactions: {
-        shouldAckReaction,
-        removeAckReactionAfterReply,
-      },
-      groups: {
-        resolveGroupPolicy: resolveChannelGroupPolicy,
-        resolveRequireMention: resolveChannelGroupRequireMention,
-      },
-      debounce: {
-        createInboundDebouncer,
-        resolveInboundDebounceMs,
-      },
-      commands: {
-        resolveCommandAuthorizedFromAuthorizers,
-        isControlCommandMessage,
-        shouldComputeCommandAuthorized,
-        shouldHandleTextCommands,
-      },
-      discord: {
-        messageActions: discordMessageActions,
-        auditChannelPermissions: auditDiscordChannelPermissions,
-        listDirectoryGroupsLive: listDiscordDirectoryGroupsLive,
-        listDirectoryPeersLive: listDiscordDirectoryPeersLive,
-        probeDiscord,
-        resolveChannelAllowlist: resolveDiscordChannelAllowlist,
-        resolveUserAllowlist: resolveDiscordUserAllowlist,
-        sendMessageDiscord,
-        sendPollDiscord,
-        monitorDiscordProvider,
-      },
-      slack: {
-        listDirectoryGroupsLive: listSlackDirectoryGroupsLive,
-        listDirectoryPeersLive: listSlackDirectoryPeersLive,
-        probeSlack,
-        resolveChannelAllowlist: resolveSlackChannelAllowlist,
-        resolveUserAllowlist: resolveSlackUserAllowlist,
-        sendMessageSlack,
-        monitorSlackProvider,
-        handleSlackAction,
-      },
-      telegram: {
-        auditGroupMembership: auditTelegramGroupMembership,
-        collectUnmentionedGroupIds: collectTelegramUnmentionedGroupIds,
-        probeTelegram,
-        resolveTelegramToken,
-        sendMessageTelegram,
-        sendPollTelegram,
-        monitorTelegramProvider,
-        messageActions: telegramMessageActions,
-      },
-      signal: {
-        probeSignal,
-        sendMessageSignal,
-        monitorSignalProvider,
-        messageActions: signalMessageActions,
-      },
-      imessage: {
-        monitorIMessageProvider,
-        probeIMessage,
-        sendMessageIMessage,
-      },
-      whatsapp: {
-        getActiveWebListener,
-        getWebAuthAgeMs,
-        logoutWeb,
-        logWebSelfId,
-        readWebSelfId,
-        webAuthExists,
-        sendMessageWhatsApp: sendMessageWhatsAppLazy,
-        sendPollWhatsApp: sendPollWhatsAppLazy,
-        loginWeb: loginWebLazy,
-        startWebLoginWithQr: startWebLoginWithQrLazy,
-        waitForWebLogin: waitForWebLoginLazy,
-        monitorWebChannel: monitorWebChannelLazy,
-        handleWhatsAppAction: handleWhatsAppActionLazy,
-        createLoginTool: createWhatsAppLoginTool,
-      },
-      line: {
-        listLineAccountIds,
-        resolveDefaultLineAccountId,
-        resolveLineAccount,
-        normalizeAccountId: normalizeLineAccountId,
-        probeLineBot,
-        sendMessageLine,
-        pushMessageLine,
-        pushMessagesLine,
-        pushFlexMessage,
-        pushTemplateMessage,
-        pushLocationMessage,
-        pushTextMessageWithQuickReplies,
-        createQuickReplyItems,
-        buildTemplateMessageFromPayload,
-        monitorLineProvider,
-      },
+    async release(params) {
+      return runWithLocalStateOwner({
+        method: "worktrees.release",
+        params: {},
+        target: params.path,
+        onForeignOwner: "refuse",
+        runLocal: async ({ env, config, signal, assertCurrent }) => {
+          const { ManagedWorktreeService } = await loadService();
+          assertCurrent();
+          await new ManagedWorktreeService({ env, getConfig: () => config }).releaseByPath(
+            params.path,
+            { signal, commitGuard: assertCurrent },
+          );
+        },
+      });
     },
-    logging: {
-      shouldLogVerbose,
-      getChildLogger: (bindings, opts) => {
-        const logger = getChildLogger(bindings, {
-          level: opts?.level ? normalizeLogLevel(opts.level) : undefined,
-        });
-        return {
-          debug: (message) => logger.debug?.(message),
-          info: (message) => logger.info(message),
-          warn: (message) => logger.warn(message),
-          error: (message) => logger.error(message),
-        };
-      },
-    },
-    state: {
-      resolveStateDir,
+    async removeIfLossless(params) {
+      return runWithLocalStateOwner({
+        method: "worktrees.removeIfLossless",
+        params: {},
+        target: params.path,
+        onForeignOwner: "refuse",
+        runLocal: async ({ env, config, signal, assertCurrent }) => {
+          const { ManagedWorktreeService } = await loadService();
+          assertCurrent();
+          return new ManagedWorktreeService({
+            env,
+            getConfig: () => config,
+          }).removeIfLosslessByPath(
+            params.path,
+            { ownerKind: params.ownerKind, ownerId: params.ownerId },
+            { signal, commitGuard: assertCurrent },
+          );
+        },
+      });
     },
   };
 }
+
+function createRuntimeSandbox(agent: PluginRuntime["agent"]): PluginRuntime["sandbox"] {
+  const readCurrentEntry = (
+    params: Parameters<PluginRuntime["sandbox"]["resolveWorkspaceAuthority"]>[0],
+    memory: ReturnType<typeof captureMemoryExactSessionReader>,
+  ) =>
+    memory
+      ? memory.read(params.sessionKey, "list")
+      : agent.session.getSessionEntry({
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          ...(params.storePath ? { storePath: params.storePath } : {}),
+        });
+  return {
+    resolveWorkspaceAuthority(params) {
+      const memory = captureMemoryExactSessionReader(params);
+      const sessionEntry = readCurrentEntry(params, memory);
+      const preparedRuntimeStatus = resolveSandboxRuntimeStatus({
+        cfg: params.config,
+        agentId: params.agentId,
+        sessionKey: params.sessionKey,
+        preparedSessionEntry: sessionEntry ?? null,
+      });
+      return resolveSandboxWorkspaceAuthority({ ...params, sessionEntry, preparedRuntimeStatus });
+    },
+    async prepareWorkspaceAuthority(input) {
+      const params = { ...input };
+      const { captureSessionEntryCurrentCheckAsyncInternal } =
+        await import("../../config/sessions/session-entry-current-check.js");
+      const prepared = await captureSessionEntryCurrentCheckAsyncInternal({
+        agentId: resolveSessionAgentId({
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          config: params.config,
+        }),
+        sessionKey: params.sessionKey,
+        storePath: params.storePath,
+        config: params.config,
+        fields: [
+          "sandbox",
+          "sandboxMode",
+          "createdActor",
+          "execHost",
+          "execNode",
+          "model",
+          "modelProvider",
+          "modelOverride",
+          "providerOverride",
+        ],
+        errorMessage: "Session workspace preparation ended. Retry the action.",
+      });
+      try {
+        const sessionEntry = prepared.entry;
+        const preparedRuntimeStatus = resolveSandboxRuntimeStatus({
+          cfg: params.config,
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          preparedSessionEntry: sessionEntry ?? null,
+        });
+        const authority = await withPreparedSessionCapabilityRead(() =>
+          resolveSandboxWorkspaceAuthority({
+            ...params,
+            sessionEntry,
+            preparedRuntimeStatus,
+          }),
+        );
+        if (!authority.sandboxed || authority.confinementError) {
+          prepared.source();
+          return authority;
+        }
+        const { resolveSandboxContext } = await import("../../agents/sandbox/context.js");
+        const sandbox = await resolveSandboxContext({
+          config: params.config,
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          workspaceDir: params.workspaceDir,
+          requireCurrentConfig: true,
+          preparedRuntimeStatus,
+          assertCurrent: prepared.source,
+        });
+        try {
+          prepared.source();
+          return authority;
+        } finally {
+          sandbox?.[Symbol.dispose]?.();
+        }
+      } finally {
+        prepared.release();
+      }
+    },
+  };
+}
+
+// Loaded by path from the plugin loader, so static export analysis cannot see this contract.
+export const createPluginRuntime: PluginRuntimeFactory = (
+  _options = {},
+  base = createRuntimeBase(enqueueSessionEventForHost),
+) => {
+  const agent = createRuntimeAgent(base.config);
+  let modelAuth = _options.modelAuth;
+  let modelConfig = _options.modelConfig;
+  const runtime: PluginRuntime = {
+    version: VERSION,
+    capabilities: base.capabilities,
+    decisions: {
+      evaluate: async (...args) =>
+        (await import("../../decisions/runtime.js")).evaluateDecision(...args),
+      evaluateV2: async (...args) =>
+        (await import("../../decisions/runtime.js")).evaluateDecisionV2(...args),
+    },
+    gateway: _options.gateway ?? createRuntimeGateway(),
+    config: base.config,
+    agent,
+    hooks: _options.hooks ?? {
+      dispatchHookAgentTurn: async () => {
+        throw new Error("Plugin hook runtime is only available inside the Gateway.");
+      },
+    },
+    subagent: _options.subagent ?? createUnavailableSubagentRuntime(),
+    nodes: _options.nodes ?? createUnavailableNodesRuntime(),
+    sandbox: createRuntimeSandbox(agent),
+    worktrees: createRuntimeWorktrees(),
+    skills: {
+      readUsage: async ({ skillFiles }) => {
+        const { isSkillUsageTracked, readSkillUsage } =
+          await import("../../skills/runtime/skill-usage.js");
+        return { tracked: isSkillUsageTracked(), usage: await readSkillUsage({}, skillFiles) };
+      },
+      recordUsed: recordToolSkillUse,
+    },
+    system: base.system,
+    media: createRuntimeMedia(),
+    webSearch: {
+      listProviders: (params) => {
+        warnPluginSdkDeprecation({
+          family: "web-search-providers",
+          method: "runtime.webSearch.listProviders",
+          replacement: "runtime.webSearch.listProvidersAsync",
+        });
+        return listWebSearchProviders(params);
+      },
+      listProvidersAsync: listWebSearchProvidersAsync,
+      search: runWebSearch,
+    },
+    channel: createRuntimeChannel(
+      _options.dispatchReplyFromConfig
+        ? { dispatchReplyFromConfig: _options.dispatchReplyFromConfig }
+        : undefined,
+    ),
+    events: { onAgentEvent, onApprovalDecision, onSessionTranscriptUpdate },
+    logging: createRuntimeLogging(),
+    state: base.state,
+
+    tts: createRuntimeTts(),
+    mediaUnderstanding: createRuntimeMediaUnderstandingFacade(),
+    get modelAuth() {
+      return (modelAuth ??= resolveNativePluginModelAuth());
+    },
+    get modelConfig() {
+      return (modelConfig ??= resolveNativePluginModelConfig());
+    },
+    // Listings stay synchronous; execution loads only when requested.
+    imageGeneration: {
+      generate: async (params) =>
+        (await import("../../image-generation/runtime.js")).generateImage(params),
+      listProviders: (params) => listImageGenerationProviders(params?.config),
+    },
+    videoGeneration: {
+      generate: async (params) =>
+        (await import("../../video-generation/runtime.js")).generateVideo(params),
+      listProviders: (params) => listVideoGenerationProviders(params?.config),
+    },
+    musicGeneration: {
+      generate: async (params) =>
+        (await import("../../music-generation/runtime.js")).generateMusic(params),
+      listProviders: (params) => listMusicGenerationProviders(params?.config),
+    },
+    llm: base.llm,
+  };
+  // SDK consumers retain these getter-only descriptors after lazy runtime materialization.
+  for (const key of [
+    "tts",
+    "mediaUnderstanding",
+    "imageGeneration",
+    "videoGeneration",
+    "musicGeneration",
+    "llm",
+  ] as const) {
+    const value = runtime[key];
+    Object.defineProperty(runtime, key, { get: () => value });
+  }
+  return runtime;
+};
 
 export type { PluginRuntime } from "./types.js";

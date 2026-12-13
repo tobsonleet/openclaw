@@ -1,54 +1,51 @@
 import type {
-  BlockStreamingCoalesceConfig,
-  DmPolicy,
-  GroupPolicy,
-  MarkdownConfig,
+  ChannelStreamingConfig,
+  ChannelStreamingProgressConfig,
   ReplyToMode,
 } from "./types.base.js";
-import type { ChannelHeartbeatVisibilityConfig } from "./types.channels.js";
-import type { DmConfig, ProviderCommandsConfig } from "./types.messages.js";
-import type { GroupToolPolicyBySenderConfig, GroupToolPolicyConfig } from "./types.tools.js";
+import type { ChannelBotLoopProtectionConfig } from "./types.bot-loop-protection.js";
+import type {
+  ChannelBotInteractionConfig,
+  ChannelExecApprovalConfig,
+  ChannelGroupDmConfig,
+  ChannelReactionConfig,
+  CommonChannelGroupConfig,
+  CommonChannelMessagingConfig,
+  MultiAccountChannelConfig,
+} from "./types.channel-messaging-common.js";
+import type { ChannelImplicitMentionsConfig } from "./types.implicit-mentions.js";
+import type { ProviderCommandsConfig } from "./types.messages.js";
+import type { SecretInput } from "./types.secrets.js";
 
-export type SlackDmConfig = {
-  /** If false, ignore all incoming Slack DMs. Default: true. */
-  enabled?: boolean;
-  /** Direct message access policy (default: pairing). */
-  policy?: DmPolicy;
-  /** Allowlist for DM senders (ids). */
-  allowFrom?: Array<string | number>;
-  /** If true, allow group DMs (default: false). */
-  groupEnabled?: boolean;
-  /** Optional allowlist for group DM channels (ids or slugs). */
-  groupChannels?: Array<string | number>;
-  /** @deprecated Prefer channels.slack.replyToModeByChatType.direct. */
+export type SlackDmConfig = ChannelGroupDmConfig;
+
+export type SlackChannelConfig = Omit<CommonChannelGroupConfig, "allowFrom"> & {
+  requireMentionInBotThreads?: boolean;
+  ignoreOtherMentions?: boolean;
   replyToMode?: ReplyToMode;
+  allowBots?: boolean | "mentions";
+  botLoopProtection?: ChannelBotLoopProtectionConfig;
+  users?: Array<string | number>;
+  presenceEvents?: SlackPresenceEventsConfig;
 };
 
-export type SlackChannelConfig = {
-  /** If false, disable the bot in this channel. (Alias for allow: false.) */
-  enabled?: boolean;
-  /** Legacy channel allow toggle; prefer enabled. */
-  allow?: boolean;
-  /** Require mentioning the bot to trigger replies. */
-  requireMention?: boolean;
-  /** Optional tool policy overrides for this channel. */
-  tools?: GroupToolPolicyConfig;
-  toolsBySender?: GroupToolPolicyBySenderConfig;
-  /** Allow bot-authored messages to trigger replies (default: false). */
-  allowBots?: boolean;
-  /** Allowlist of users that can invoke the bot in this channel. */
-  users?: Array<string | number>;
-  /** Optional skill filter for this channel. */
-  skills?: string[];
-  /** Optional system prompt for this channel. */
-  systemPrompt?: string;
+type SlackPresenceEventsConfig = {
+  mode?: "off" | "auto" | "on";
+  prompt?: string;
 };
 
 export type SlackReactionNotificationMode = "off" | "own" | "all" | "allowlist";
-export type SlackStreamMode = "replace" | "status_final" | "append";
+export type SlackStreamingProgressConfig = ChannelStreamingProgressConfig & {
+  style?: "card" | "compact";
+  nativeTaskCards?: boolean;
+};
+export type SlackChannelStreamingConfig = ChannelStreamingConfig<SlackStreamingProgressConfig>;
+export type SlackExecApprovalConfig = ChannelExecApprovalConfig;
+export type SlackCapabilitiesConfig = string[];
 
 export type SlackActionConfig = {
   reactions?: boolean;
+  channels?: boolean;
   messages?: boolean;
   pins?: boolean;
   search?: boolean;
@@ -59,121 +56,68 @@ export type SlackActionConfig = {
 };
 
 export type SlackSlashCommandConfig = {
-  /** Enable handling for the configured slash command (default: false). */
   enabled?: boolean;
-  /** Slash command name (default: "openclaw"). */
   name?: string;
-  /** Session key prefix for slash commands (default: "slack:slash"). */
   sessionPrefix?: string;
-  /** Reply ephemerally (default: true). */
   ephemeral?: boolean;
 };
 
 export type SlackThreadConfig = {
-  /** Scope for thread history context (thread|channel). Default: thread. */
   historyScope?: "thread" | "channel";
-  /** If true, thread sessions inherit the parent channel transcript. Default: false. */
   inheritParent?: boolean;
-  /** Maximum number of thread messages to fetch as context when starting a new thread session (default: 20). Set to 0 to disable thread history fetching. */
   initialHistoryLimit?: number;
 };
 
-export type SlackAccountConfig = {
-  /** Optional display name for this account (used in CLI/UI lists). */
-  name?: string;
-  /** Slack connection mode (socket|http). Default: socket. */
-  mode?: "socket" | "http";
-  /** Slack signing secret (required for HTTP mode). */
-  signingSecret?: string;
-  /** Slack Events API webhook path (default: /slack/events). */
-  webhookPath?: string;
-  /** Optional provider capability tags used for agent/runtime guidance. */
-  capabilities?: string[];
-  /** Markdown formatting overrides (tables). */
-  markdown?: MarkdownConfig;
-  /** Override native command registration for Slack (bool or "auto"). */
-  commands?: ProviderCommandsConfig;
-  /** Allow channel-initiated config writes (default: true). */
-  configWrites?: boolean;
-  /** If false, do not start this Slack account. Default: true. */
-  enabled?: boolean;
-  botToken?: string;
-  appToken?: string;
-  userToken?: string;
-  /** If true, restrict user token to read operations only. Default: true. */
-  userTokenReadOnly?: boolean;
-  /** Allow bot-authored messages to trigger replies (default: false). */
-  allowBots?: boolean;
-  /** Default mention requirement for channel messages (default: true). */
-  requireMention?: boolean;
-  /**
-   * Controls how channel messages are handled:
-   * - "open": channels bypass allowlists; mention-gating applies
-   * - "disabled": block all channel messages
-   * - "allowlist": only allow channels present in channels.slack.channels
-   */
-  groupPolicy?: GroupPolicy;
-  /** Max channel messages to keep as history context (0 disables). */
-  historyLimit?: number;
-  /** Max DM turns to keep as history context. */
-  dmHistoryLimit?: number;
-  /** Per-DM config overrides keyed by user ID. */
-  dms?: Record<string, DmConfig>;
-  textChunkLimit?: number;
-  /** Chunking mode: "length" (default) splits by size; "newline" splits on every newline. */
-  chunkMode?: "length" | "newline";
-  blockStreaming?: boolean;
-  /** Merge streamed block replies before sending. */
-  blockStreamingCoalesce?: BlockStreamingCoalesceConfig;
-  /**
-   * Enable Slack native text streaming (Agents & AI Apps). Default: true.
-   *
-   * Set to `false` to disable native Slack text streaming and use normal reply
-   * delivery behavior only.
-   */
-  streaming?: boolean;
-  /** Slack stream preview mode (replace|status_final|append). Default: replace. */
-  streamMode?: SlackStreamMode;
-  mediaMaxMb?: number;
-  /** Reaction notification mode (off|own|all|allowlist). Default: own. */
-  reactionNotifications?: SlackReactionNotificationMode;
-  /** Allowlist for reaction notifications when mode is allowlist. */
-  reactionAllowlist?: Array<string | number>;
-  /** Control reply threading when reply tags are present (off|first|all). */
-  replyToMode?: ReplyToMode;
-  /**
-   * Optional per-chat-type reply threading overrides.
-   * Example: { direct: "all", group: "first", channel: "off" }.
-   */
-  replyToModeByChatType?: Partial<Record<"direct" | "group" | "channel", ReplyToMode>>;
-  /** Thread session behavior. */
-  thread?: SlackThreadConfig;
-  actions?: SlackActionConfig;
-  slashCommand?: SlackSlashCommandConfig;
-  /**
-   * Alias for dm.policy (prefer this so it inherits cleanly via base->account shallow merge).
-   * Legacy key: channels.slack.dm.policy.
-   */
-  dmPolicy?: DmPolicy;
-  /**
-   * Alias for dm.allowFrom (prefer this so it inherits cleanly via base->account shallow merge).
-   * Legacy key: channels.slack.dm.allowFrom.
-   */
-  allowFrom?: Array<string | number>;
-  dm?: SlackDmConfig;
-  channels?: Record<string, SlackChannelConfig>;
-  /** Heartbeat visibility settings for this channel. */
-  heartbeat?: ChannelHeartbeatVisibilityConfig;
-  /** Outbound response prefix override for this channel/account. */
-  responsePrefix?: string;
-  /**
-   * Per-channel ack reaction override.
-   * Slack uses shortcodes (e.g., "eyes") rather than unicode emoji.
-   */
-  ackReaction?: string;
+export type SlackRelayConfig = {
+  url?: string;
+  authToken?: SecretInput;
+  gatewayId?: string;
 };
 
-export type SlackConfig = {
-  /** Optional per-account Slack configuration (multi-account). */
-  accounts?: Record<string, SlackAccountConfig>;
-} & SlackAccountConfig;
+export type SlackAccountConfig = Omit<
+  CommonChannelMessagingConfig<
+    SlackCapabilitiesConfig,
+    string | number,
+    string,
+    SlackChannelStreamingConfig
+  >,
+  "groupAllowFrom"
+> &
+  ChannelBotInteractionConfig &
+  ChannelReactionConfig<SlackReactionNotificationMode, never, string, true> & {
+    joinIntro?: boolean;
+    /** @deprecated Doctor-only legacy input. */
+    identity?: "bot" | "user";
+    /** @deprecated Doctor-only legacy input. */
+    socketMode?: {
+      clientPingTimeout?: number;
+      serverPingTimeout?: number;
+      pingPongLoggingEnabled?: boolean;
+    };
+    postAs?: "bot" | "user";
+    mode?: "socket" | "http" | "relay";
+    relay?: SlackRelayConfig;
+    signingSecret?: SecretInput;
+    webhookPath?: string;
+    execApprovals?: SlackExecApprovalConfig;
+    commands?: ProviderCommandsConfig;
+    botToken?: SecretInput;
+    appToken?: SecretInput;
+    userToken?: SecretInput;
+    userTokenReadOnly?: boolean;
+    requireMention?: boolean;
+    requireMentionInBotThreads?: boolean;
+    implicitMentions?: ChannelImplicitMentionsConfig;
+    unfurlLinks?: boolean;
+    unfurlMedia?: boolean;
+    replyToModeByChatType?: Partial<Record<"direct" | "group" | "channel", ReplyToMode>>;
+    thread?: SlackThreadConfig;
+    presenceEvents?: SlackPresenceEventsConfig;
+    actions?: SlackActionConfig;
+    slashCommand?: SlackSlashCommandConfig;
+    dm?: SlackDmConfig;
+    channels?: Record<string, SlackChannelConfig>;
+    typingReaction?: string;
+  };
+
+export type SlackConfig = MultiAccountChannelConfig<SlackAccountConfig>;

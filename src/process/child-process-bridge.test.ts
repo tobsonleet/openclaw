@@ -1,99 +1,38 @@
-import { spawn } from "node:child_process";
-import path from "node:path";
-import process from "node:process";
-import { afterEach, describe, expect, it } from "vitest";
+import { ChildProcess } from "node:child_process";
+import { describe, expect, it, vi } from "vitest";
 import { attachChildProcessBridge } from "./child-process-bridge.js";
 
-function waitForLine(stream: NodeJS.ReadableStream, timeoutMs = 2000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let buffer = "";
-
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error("timeout waiting for line"));
-    }, timeoutMs);
-
-    const onData = (chunk: Buffer | string): void => {
-      buffer += chunk.toString();
-      const idx = buffer.indexOf("\n");
-      if (idx >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        cleanup();
-        resolve(line);
-      }
-    };
-
-    const onError = (err: unknown): void => {
-      cleanup();
-      reject(err);
-    };
-
-    const cleanup = (): void => {
-      clearTimeout(timeout);
-      stream.off("data", onData);
-      stream.off("error", onError);
-    };
-
-    stream.on("data", onData);
-    stream.on("error", onError);
-  });
-}
-
 describe("attachChildProcessBridge", () => {
-  const children: Array<{ kill: (signal?: NodeJS.Signals) => boolean }> = [];
-  const detachments: Array<() => void> = [];
-
-  afterEach(() => {
-    for (const detach of detachments) {
-      try {
-        detach();
-      } catch {
-        // ignore
+  it.each([true, false])("retains handlers until close (child emitted exit=%s)", (exited) => {
+    const signal: NodeJS.Signals = "SIGTERM";
+    const existingListeners = new Set(process.listeners(signal));
+    const child = new ChildProcess();
+    const kill = vi.spyOn(child, "kill").mockReturnValue(true);
+    const onSignal = vi.fn();
+    child.on("error", () => {});
+    const { detach } = attachChildProcessBridge(child, onSignal);
+    const signalListener = process
+      .listeners(signal)
+      .find((listener) => !existingListeners.has(listener));
+    try {
+      expect(signalListener).toBeDefined();
+      child.emit("error", new Error("signal delivery failed"));
+      expect(process.listeners(signal)).toContain(signalListener);
+      signalListener?.(signal);
+      expect(kill).toHaveBeenCalledExactlyOnceWith(signal);
+      expect(onSignal).toHaveBeenCalledExactlyOnceWith(signal);
+      if (exited) {
+        child.emit("exit", 0, null);
+        expect(process.listeners(signal)).toContain(signalListener);
+        signalListener?.(signal);
+        expect(kill).toHaveBeenCalledOnce();
+        expect(onSignal).toHaveBeenCalledOnce();
       }
+      child.emit("close", 0, null);
+      expect(process.listeners(signal)).not.toContain(signalListener);
+    } finally {
+      detach();
+      kill.mockRestore();
     }
-    detachments.length = 0;
-    for (const child of children) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-    children.length = 0;
   });
-
-  it("forwards SIGTERM to the wrapped child", async () => {
-    const childPath = path.resolve(process.cwd(), "test/fixtures/child-process-bridge/child.js");
-
-    const beforeSigterm = new Set(process.listeners("SIGTERM"));
-    const child = spawn(process.execPath, [childPath], {
-      stdio: ["ignore", "pipe", "inherit"],
-      env: process.env,
-    });
-    const { detach } = attachChildProcessBridge(child);
-    detachments.push(detach);
-    children.push(child);
-    const afterSigterm = process.listeners("SIGTERM");
-    const addedSigterm = afterSigterm.find((listener) => !beforeSigterm.has(listener));
-
-    if (!child.stdout) {
-      throw new Error("expected stdout");
-    }
-    const ready = await waitForLine(child.stdout);
-    expect(ready).toBe("ready");
-
-    // Simulate systemd sending SIGTERM to the parent process.
-    if (!addedSigterm) {
-      throw new Error("expected SIGTERM listener");
-    }
-    addedSigterm("SIGTERM");
-
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("timeout waiting for child exit")), 10_000);
-      child.once("exit", () => {
-        clearTimeout(timeout);
-        resolve();
-      });
-    });
-  }, 20_000);
 });

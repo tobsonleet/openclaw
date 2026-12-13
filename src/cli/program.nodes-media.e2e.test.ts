@@ -1,9 +1,25 @@
-import * as fs from "node:fs/promises";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseCameraSnapPayload, parseCameraClipPayload } from "./nodes-camera.js";
-import { callGateway, installBaseProgramMocks, runTui, runtime } from "./program.test-mocks.js";
+import fs from "node:fs/promises";
+import type { Command } from "commander";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import * as tmpDirOwner from "../infra/tmp-openclaw-dir.js";
+import {
+  createNodesProgram,
+  gatewayRequests,
+  mockGateway,
+} from "./program.nodes-cli-test-support.js";
+import { IOS_NODE, createIosNodeListResponse } from "./program.nodes-test-helpers.js";
+import { runtime } from "./program.test-mocks.js";
 
-installBaseProgramMocks();
+let nodesCamera: typeof import("./nodes-camera.js");
+let registerNodesCli: typeof import("./nodes-cli.js").registerNodesCli;
+
+const camera = { id: "front", name: "Front Camera", position: "front" };
+const snapPayload = { format: "jpg", base64: "aGk=", width: 1, height: 1 };
+const malformedDevices = [null, 7, "invalid", []];
+function cameraArgs(command: string, ...extra: string[]) {
+  return ["nodes", "camera", command, "--node", "ios-node", ...extra];
+}
 
 function getFirstRuntimeLogLine(): string {
   const first = runtime.log.mock.calls[0]?.[0];
@@ -13,176 +29,196 @@ function getFirstRuntimeLogLine(): string {
   return first;
 }
 
-async function expectLoggedSingleMediaFile(params?: {
-  expectedContent?: string;
-  expectedPathPattern?: RegExp;
-}): Promise<string> {
-  const out = getFirstRuntimeLogLine();
-  const mediaPath = out.replace(/^MEDIA:/, "").trim();
-  if (params?.expectedPathPattern) {
-    expect(mediaPath).toMatch(params.expectedPathPattern);
+async function expectMediaFile(mediaPath: string, pattern?: RegExp, content = "hi") {
+  if (pattern) {
+    expect(mediaPath).toMatch(pattern);
   }
-  try {
-    await expect(fs.readFile(mediaPath, "utf8")).resolves.toBe(params?.expectedContent ?? "hi");
-  } finally {
-    await fs.unlink(mediaPath).catch(() => {});
-  }
-  return mediaPath;
+  expect((await fs.stat(mediaPath)).isFile()).toBe(true);
+  await expect(fs.readFile(mediaPath, "utf8")).resolves.toBe(content);
 }
-
-const IOS_NODE = {
-  nodeId: "ios-node",
-  displayName: "iOS Node",
-  remoteIp: "192.168.0.88",
-  connected: true,
-} as const;
 
 function mockNodeGateway(command?: string, payload?: Record<string, unknown>) {
-  callGateway.mockImplementation(async (...args: unknown[]) => {
-    const opts = (args[0] ?? {}) as { method?: string };
-    if (opts.method === "node.list") {
-      return {
-        ts: Date.now(),
-        nodes: [IOS_NODE],
-      };
-    }
-    if (opts.method === "node.invoke" && command) {
-      return {
-        ok: true,
-        nodeId: IOS_NODE.nodeId,
-        command,
-        payload,
-      };
-    }
-    return { ok: true };
+  mockGateway({
+    "node.list": createIosNodeListResponse(),
+    "node.invoke": command ? { ok: true, nodeId: IOS_NODE.nodeId, command, payload } : { ok: true },
   });
 }
 
-const { buildProgram } = await import("./program.js");
+function nodeInvokeCalls() {
+  return gatewayRequests()
+    .filter((call) => call.method === "node.invoke")
+    .map((call) => {
+      const params = (call.params ?? {}) as Record<string, unknown>;
+      const commandParams = (params.params ?? {}) as Record<string, unknown>;
+      return { method: call.method, params, commandParams };
+    });
+}
 
 describe("cli program (nodes media)", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    runTui.mockResolvedValue(undefined);
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+  let program: Command;
+
+  beforeAll(async () => {
+    ({ registerNodesCli } = await import("./nodes-cli.js"));
+    nodesCamera = await import("./nodes-camera.js");
+    program = await createNodesProgram(registerNodesCli);
   });
 
-  it("runs nodes camera snap and prints two MEDIA paths", async () => {
-    mockNodeGateway("camera.snap", { format: "jpg", base64: "aGk=", width: 1, height: 1 });
-
-    const program = buildProgram();
+  async function runNodesCommand(argv: string[]) {
     runtime.log.mockClear();
-    await program.parseAsync(["nodes", "camera", "snap", "--node", "ios-node"], { from: "user" });
+    await program.parseAsync(argv, { from: "user" });
+  }
 
-    const invokeCalls = callGateway.mock.calls
-      .map((call) => call[0] as { method?: string; params?: Record<string, unknown> })
-      .filter((call) => call.method === "node.invoke");
-    const facings = invokeCalls
-      .map((call) => (call.params?.params as { facing?: string } | undefined)?.facing)
-      .filter((facing): facing is string => Boolean(facing))
-      .toSorted((a, b) => a.localeCompare(b));
-    expect(facings).toEqual(["back", "front"]);
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(tmpDirOwner, "resolvePreferredOpenClawTmpDir").mockReturnValue(
+      tempDirs.make("nodes-media-cli-"),
+    );
+  });
 
-    const out = getFirstRuntimeLogLine();
-    const mediaPaths = out
-      .split("\n")
-      .filter((l) => l.startsWith("MEDIA:"))
-      .map((l) => l.replace(/^MEDIA:/, ""))
-      .filter(Boolean);
-    expect(mediaPaths).toHaveLength(2);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-    try {
-      for (const p of mediaPaths) {
-        await expect(fs.readFile(p, "utf8")).resolves.toBe("hi");
-      }
-    } finally {
-      await Promise.all(mediaPaths.map((p) => fs.unlink(p).catch(() => {})));
+  it.each([false, true])("filters malformed cameras from output (JSON: %s)", async (json) => {
+    mockNodeGateway("camera.list", { devices: [...malformedDevices, camera] });
+    await runNodesCommand(cameraArgs("list", ...(json ? ["--json"] : [])));
+    if (json) {
+      expect(runtime.writeJson).toHaveBeenCalledWith([camera]);
+    } else {
+      expect(runtime.log.mock.calls.flat().join("\n")).toContain("Front Camera");
+      expect(runtime.error).not.toHaveBeenCalled();
     }
   });
 
-  it("runs nodes camera clip and prints one MEDIA path", async () => {
-    mockNodeGateway("camera.clip", {
-      format: "mp4",
-      base64: "aGk=",
-      durationMs: 3000,
-      hasAudio: true,
-    });
+  it("reports no cameras when every returned device record is malformed", async () => {
+    mockNodeGateway("camera.list", { devices: malformedDevices });
 
-    const program = buildProgram();
-    runtime.log.mockClear();
-    await program.parseAsync(
-      ["nodes", "camera", "clip", "--node", "ios-node", "--duration", "3000"],
-      { from: "user" },
-    );
+    await runNodesCommand(cameraArgs("list"));
 
-    expect(callGateway).toHaveBeenCalledWith(
-      expect.objectContaining({
-        method: "node.invoke",
-        params: expect.objectContaining({
-          nodeId: "ios-node",
-          command: "camera.clip",
-          timeoutMs: 90000,
-          idempotencyKey: "idem-test",
-          params: expect.objectContaining({
-            facing: "front",
-            durationMs: 3000,
-            includeAudio: true,
-            format: "mp4",
-          }),
-        }),
-      }),
-    );
-
-    await expectLoggedSingleMediaFile({
-      expectedPathPattern: /openclaw-camera-clip-front-.*\.mp4$/,
-    });
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("No cameras reported."));
   });
 
-  it("runs nodes camera snap with facing front and passes params", async () => {
-    mockNodeGateway("camera.snap", { format: "jpg", base64: "aGk=", width: 1, height: 1 });
+  it.each([false, true])("lists legacy Windows cameras (JSON: %s)", async (json) => {
+    // Response captured in #181348, with a shortened device ID.
+    mockNodeGateway("camera.list", {
+      cameras: [{ DeviceId: "windows-camera", Name: "EasyCamera", IsDefault: true }],
+    });
 
-    const program = buildProgram();
-    runtime.log.mockClear();
-    await program.parseAsync(
-      [
-        "nodes",
-        "camera",
-        "snap",
-        "--node",
-        "ios-node",
-        "--facing",
-        "front",
-        "--max-width",
-        "640",
-        "--quality",
-        "0.8",
-        "--delay-ms",
-        "2000",
-        "--device-id",
-        "cam-123",
-      ],
-      { from: "user" },
-    );
+    await runNodesCommand(cameraArgs("list", ...(json ? ["--json"] : [])));
 
-    expect(callGateway).toHaveBeenCalledWith(
-      expect.objectContaining({
-        method: "node.invoke",
-        params: expect.objectContaining({
-          nodeId: "ios-node",
-          command: "camera.snap",
-          timeoutMs: 20000,
-          idempotencyKey: "idem-test",
-          params: expect.objectContaining({
-            facing: "front",
-            maxWidth: 640,
-            quality: 0.8,
-            delayMs: 2000,
-            deviceId: "cam-123",
-          }),
-        }),
-      }),
-    );
+    if (json) {
+      expect(runtime.writeJson).toHaveBeenCalledWith([
+        { id: "windows-camera", name: "EasyCamera", IsDefault: true },
+      ]);
+    } else {
+      const output = runtime.log.mock.calls.join("\n");
+      expect(output).toContain("EasyCamera");
+      expect(output).toContain("windows-camera");
+    }
+  });
 
-    await expectLoggedSingleMediaFile();
+  it("strips node-reported control characters from the camera list table", async () => {
+    mockNodeGateway("camera.list", {
+      devices: [{ name: "front\u0007cam", position: "\u001b[2Jback", id: "dev\u001b]0;x\u0007-1" }],
+    });
+
+    await runNodesCommand(cameraArgs("list"));
+
+    const output = runtime.log.mock.calls.join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).toMatch(/frontcam\s.*back\s.*dev-1/u);
+  });
+
+  it.each([
+    ["--facing", "   ", "invalid facing:     (expected front|back|both)"],
+    ["--quality", "1.5", "--quality must be at most 1."],
+    ["--delay-ms", "-1", "--delay-ms must be a non-negative integer."],
+  ])("rejects invalid %s before node lookup", async (option, value, diagnostic) => {
+    mockNodeGateway();
+
+    await expect(runNodesCommand(cameraArgs("snap", option, value))).rejects.toThrow(/exit/i);
+
+    expect(runtime.error).toHaveBeenCalledWith("nodes camera snap failed: " + diagnostic);
+    expect(gatewayRequests()).toEqual([]);
+  });
+
+  it("forwards normalized --facing FRONT", async () => {
+    mockNodeGateway("camera.snap", snapPayload);
+
+    await runNodesCommand(cameraArgs("snap", "--facing", " FRONT "));
+
+    expect(nodeInvokeCalls()).toMatchObject([
+      { params: { command: "camera.snap" }, commandParams: { facing: "front" } },
+    ]);
+    await expectMediaFile(getFirstRuntimeLogLine().trim(), /openclaw-camera-snap-front-.*\.jpg$/);
+  });
+
+  it("makes one facing-less request and forwards deviceId when --facing is omitted", async () => {
+    mockNodeGateway("camera.snap", snapPayload);
+
+    await runNodesCommand(cameraArgs("snap", "--device-id", "camera-device"));
+
+    const invokes = nodeInvokeCalls();
+    expect(invokes).toMatchObject([
+      {
+        params: { nodeId: "ios-node", command: "camera.snap" },
+        commandParams: { deviceId: "camera-device", quality: undefined, delayMs: undefined },
+      },
+    ]);
+    expect(invokes[0]?.commandParams).not.toHaveProperty("facing");
+    await expectMediaFile(getFirstRuntimeLogLine().trim(), /openclaw-camera-snap-unknown-.*\.jpg$/);
+  });
+
+  it("forwards numeric --quality and --delay-ms values", async () => {
+    mockNodeGateway("camera.snap", snapPayload);
+
+    await runNodesCommand(cameraArgs("snap", "--quality", "0.7", "--delay-ms", "500"));
+
+    expect(nodeInvokeCalls()).toMatchObject([{ commandParams: { quality: 0.7, delayMs: 500 } }]);
+    await expectMediaFile(getFirstRuntimeLogLine().trim());
+  });
+
+  it.each([
+    ["malformed image data", "jpg", "not-base64!", "writeBase64ToFile: invalid base64 payload"],
+    ["an unsafe image extension", "../evil", "aGk=", "invalid media format"],
+  ])(
+    "does not publish the front camera when the back camera returns %s",
+    async (_name, format, base64, diagnostic) => {
+      mockGateway((request) => {
+        if (request.method === "node.list") {
+          return createIosNodeListResponse();
+        }
+        const params = request.params as { params: { facing: string } };
+        return {
+          payload:
+            params.params.facing === "front" ? snapPayload : { ...snapPayload, format, base64 },
+        };
+      });
+      using writer = vi.spyOn(nodesCamera, "writeCameraPayloadToFile");
+      using rename = vi.spyOn(fs, "rename");
+
+      await expect(runNodesCommand(cameraArgs("snap", "--facing", "both"))).rejects.toThrow(
+        /exit/i,
+      );
+
+      expect(runtime.error).toHaveBeenCalledWith("nodes camera snap failed: " + diagnostic);
+      expect(nodeInvokeCalls().map((call) => call.commandParams.facing)).toEqual(["front", "back"]);
+      expect(writer).not.toHaveBeenCalled();
+      expect(rename).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not activate the back camera after the front returns an unsafe extension", async () => {
+    mockNodeGateway("camera.snap", { ...snapPayload, format: "../evil" });
+    using writer = vi.spyOn(nodesCamera, "writeCameraPayloadToFile");
+
+    await expect(runNodesCommand(cameraArgs("snap", "--facing", "both"))).rejects.toThrow(/exit/i);
+
+    expect(runtime.error).toHaveBeenCalledWith("nodes camera snap failed: invalid media format");
+    expect(nodeInvokeCalls().map((call) => call.commandParams.facing)).toEqual(["front"]);
+    expect(writer).not.toHaveBeenCalled();
   });
 
   it("runs nodes camera clip with --no-audio", async () => {
@@ -193,210 +229,66 @@ describe("cli program (nodes media)", () => {
       hasAudio: false,
     });
 
-    const program = buildProgram();
-    runtime.log.mockClear();
-    await program.parseAsync(
-      [
-        "nodes",
-        "camera",
-        "clip",
-        "--node",
-        "ios-node",
-        "--duration",
-        "3000",
-        "--no-audio",
-        "--device-id",
-        "cam-123",
-      ],
-      { from: "user" },
+    await runNodesCommand(
+      cameraArgs("clip", "--duration", "3000", "--no-audio", "--device-id", "cam-123"),
     );
 
-    expect(callGateway).toHaveBeenCalledWith(
-      expect.objectContaining({
-        method: "node.invoke",
-        params: expect.objectContaining({
-          nodeId: "ios-node",
-          command: "camera.clip",
-          timeoutMs: 90000,
-          idempotencyKey: "idem-test",
-          params: expect.objectContaining({
-            includeAudio: false,
-            deviceId: "cam-123",
-          }),
-        }),
-      }),
-    );
-
-    await expectLoggedSingleMediaFile();
-  });
-
-  it("runs nodes camera clip with human duration (10s)", async () => {
-    mockNodeGateway("camera.clip", {
-      format: "mp4",
-      base64: "aGk=",
-      durationMs: 10_000,
-      hasAudio: true,
+    const invoke = nodeInvokeCalls().at(-1);
+    expect(invoke).toMatchObject({
+      method: "node.invoke",
+      params: {
+        nodeId: "ios-node",
+        command: "camera.clip",
+        timeoutMs: 90000,
+      },
+      commandParams: { includeAudio: false, deviceId: "cam-123" },
     });
-
-    const program = buildProgram();
-    runtime.log.mockClear();
-    await program.parseAsync(
-      ["nodes", "camera", "clip", "--node", "ios-node", "--duration", "10s"],
-      { from: "user" },
+    expect(invoke?.params.idempotencyKey).toEqual(
+      expect.stringMatching(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      ),
     );
 
-    expect(callGateway).toHaveBeenCalledWith(
-      expect.objectContaining({
-        method: "node.invoke",
-        params: expect.objectContaining({
-          nodeId: "ios-node",
-          command: "camera.clip",
-          params: expect.objectContaining({ durationMs: 10_000 }),
-        }),
-      }),
-    );
+    await expectMediaFile(getFirstRuntimeLogLine().trim());
   });
 
-  it("runs nodes canvas snapshot and prints MEDIA path", async () => {
-    mockNodeGateway("canvas.snapshot", { format: "png", base64: "aGk=" });
-
-    const program = buildProgram();
-    runtime.log.mockClear();
-    await program.parseAsync(
-      ["nodes", "canvas", "snapshot", "--node", "ios-node", "--format", "png"],
-      { from: "user" },
-    );
-
-    await expectLoggedSingleMediaFile({
-      expectedPathPattern: /openclaw-canvas-snapshot-.*\.png$/,
-    });
-  });
-
-  it("fails nodes camera snap on invalid facing", async () => {
+  it("fails nodes camera snap when --facing both and --device-id are combined", async () => {
     mockNodeGateway();
-
-    const program = buildProgram();
-    runtime.error.mockClear();
-
     await expect(
-      program.parseAsync(["nodes", "camera", "snap", "--node", "ios-node", "--facing", "nope"], {
-        from: "user",
-      }),
+      runNodesCommand(cameraArgs("snap", "--facing", "both", "--device-id", "cam-123")),
     ).rejects.toThrow(/exit/i);
-
-    expect(runtime.error.mock.calls.some(([msg]) => /invalid facing/i.test(String(msg)))).toBe(
-      true,
+    expect(runtime.error).toHaveBeenCalledWith(
+      expect.stringMatching(/facing=both is not allowed when --device-id is set/i),
     );
   });
 
-  describe("URL-based payloads", () => {
-    let originalFetch: typeof globalThis.fetch;
-
-    beforeAll(() => {
-      originalFetch = globalThis.fetch;
-      globalThis.fetch = vi.fn(
+  it.each(["snap", "clip"] as const)("writes camera %s URL payloads", async (command) => {
+    const snap = command === "snap";
+    using _ = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
         async () =>
-          new Response("url-content", {
-            status: 200,
-            headers: { "content-length": String("11") },
-          }),
-      ) as unknown as typeof globalThis.fetch;
-    });
-
-    afterAll(() => {
-      globalThis.fetch = originalFetch;
-    });
-
-    it("runs nodes camera snap with url payload", async () => {
-      mockNodeGateway("camera.snap", {
-        format: "jpg",
-        url: "https://example.com/photo.jpg",
-        width: 640,
-        height: 480,
-      });
-
-      const program = buildProgram();
-      runtime.log.mockClear();
-      await program.parseAsync(
-        ["nodes", "camera", "snap", "--node", "ios-node", "--facing", "front"],
-        { from: "user" },
+          new Response("url-content", { status: 200, headers: { "content-length": "11" } }),
       );
 
-      await expectLoggedSingleMediaFile({
-        expectedPathPattern: /openclaw-camera-snap-front-.*\.jpg$/,
-        expectedContent: "url-content",
-      });
+    mockNodeGateway(`camera.${command}`, {
+      url: `https://${IOS_NODE.remoteIp}/media`,
+      ...(snap
+        ? { format: "jpg", width: 640, height: 480 }
+        : { format: "mp4", durationMs: 5000, hasAudio: true }),
     });
-
-    it("runs nodes camera clip with url payload", async () => {
-      mockNodeGateway("camera.clip", {
-        format: "mp4",
-        url: "https://example.com/clip.mp4",
-        durationMs: 5000,
-        hasAudio: true,
-      });
-
-      const program = buildProgram();
-      runtime.log.mockClear();
-      await program.parseAsync(
-        ["nodes", "camera", "clip", "--node", "ios-node", "--duration", "5000"],
-        { from: "user" },
-      );
-
-      await expectLoggedSingleMediaFile({
-        expectedPathPattern: /openclaw-camera-clip-front-.*\.mp4$/,
-        expectedContent: "url-content",
-      });
-    });
-  });
-
-  describe("parseCameraSnapPayload with url", () => {
-    it("accepts url without base64", () => {
-      const result = parseCameraSnapPayload({
-        format: "jpg",
-        url: "https://example.com/photo.jpg",
-        width: 640,
-        height: 480,
-      });
-      expect(result.url).toBe("https://example.com/photo.jpg");
-      expect(result.base64).toBeUndefined();
-    });
-
-    it("accepts both base64 and url", () => {
-      const result = parseCameraSnapPayload({
-        format: "jpg",
-        base64: "aGk=",
-        url: "https://example.com/photo.jpg",
-        width: 640,
-        height: 480,
-      });
-      expect(result.base64).toBe("aGk=");
-      expect(result.url).toBe("https://example.com/photo.jpg");
-    });
-
-    it("rejects payload with neither base64 nor url", () => {
-      expect(() => parseCameraSnapPayload({ format: "jpg", width: 640, height: 480 })).toThrow(
-        "invalid camera.snap payload",
-      );
-    });
-  });
-
-  describe("parseCameraClipPayload with url", () => {
-    it("accepts url without base64", () => {
-      const result = parseCameraClipPayload({
-        format: "mp4",
-        url: "https://example.com/clip.mp4",
-        durationMs: 3000,
-        hasAudio: true,
-      });
-      expect(result.url).toBe("https://example.com/clip.mp4");
-      expect(result.base64).toBeUndefined();
-    });
-
-    it("rejects payload with neither base64 nor url", () => {
-      expect(() =>
-        parseCameraClipPayload({ format: "mp4", durationMs: 3000, hasAudio: true }),
-      ).toThrow("invalid camera.clip payload");
-    });
+    await runNodesCommand(
+      cameraArgs(command, ...(snap ? ["--facing", "both"] : ["--duration", "5000"])),
+    );
+    const paths = getFirstRuntimeLogLine().trim().split("\n");
+    expect(paths).toHaveLength(snap ? 2 : 1);
+    if (snap) {
+      const facings = nodeInvokeCalls().map((call) => call.commandParams.facing);
+      expect(facings).toEqual(["front", "back"]);
+    }
+    const pattern = snap
+      ? /openclaw-camera-snap-(front|back)-.*\.jpg$/
+      : /openclaw-camera-clip-front-.*\.mp4$/;
+    await Promise.all(paths.map((file) => expectMediaFile(file, pattern, "url-content")));
   });
 });

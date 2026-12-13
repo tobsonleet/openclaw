@@ -23,29 +23,23 @@ struct WizardCliOptions {
             case "--json":
                 opts.json = true
             case "--url":
-                opts.url = self.nextValue(args, index: &i)
+                opts.url = CLIArgParsingSupport.nextValue(args, index: &i)
             case "--token":
-                opts.token = self.nextValue(args, index: &i)
+                opts.token = CLIArgParsingSupport.nextValue(args, index: &i)
             case "--password":
-                opts.password = self.nextValue(args, index: &i)
+                opts.password = CLIArgParsingSupport.nextValue(args, index: &i)
             case "--mode":
-                if let value = nextValue(args, index: &i) {
+                if let value = CLIArgParsingSupport.nextValue(args, index: &i) {
                     opts.mode = value
                 }
             case "--workspace":
-                opts.workspace = self.nextValue(args, index: &i)
+                opts.workspace = CLIArgParsingSupport.nextValue(args, index: &i)
             default:
                 break
             }
             i += 1
         }
         return opts
-    }
-
-    private static func nextValue(_ args: [String], index: inout Int) -> String? {
-        guard index + 1 < args.count else { return nil }
-        index += 1
-        return args[index].trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -60,14 +54,13 @@ enum WizardCliError: Error, CustomStringConvertible {
         switch self {
         case let .invalidUrl(raw): "Invalid URL: \(raw)"
         case .missingRemoteUrl: "gateway.remote.url is missing"
-        case let .gatewayError(msg): msg
-        case let .decodeError(msg): msg
+        case let .gatewayError(msg), let .decodeError(msg): msg
         case .cancelled: "Wizard cancelled"
         }
     }
 }
 
-func runWizardCommand(_ args: [String]) async {
+func runWizardCommand(_ args: [String], configURL: URL) async {
     let opts = WizardCliOptions.parse(args)
     if opts.help {
         print("""
@@ -78,6 +71,7 @@ func runWizardCommand(_ args: [String]) async {
                               [--mode <local|remote>] [--workspace <path>] [--json]
 
         Options:
+          --profile <name>  App profile; overrides OPENCLAW_PROFILE (default: default)
           --url <url>        Gateway WebSocket URL (overrides config)
           --token <token>    Gateway token (if required)
           --password <pw>    Gateway password (if required)
@@ -89,20 +83,41 @@ func runWizardCommand(_ args: [String]) async {
         return
     }
 
-    let config = loadGatewayConfig()
+    let config = loadGatewayConfig(from: configURL)
     do {
         guard isatty(STDIN_FILENO) != 0 else {
             throw WizardCliError.gatewayError("Wizard requires an interactive TTY.")
         }
         let endpoint = try resolveWizardGatewayEndpoint(opts: opts, config: config)
-        let client = GatewayWizardClient(
+        let client = GatewayChannelActor(
             url: endpoint.url,
             token: endpoint.token,
             password: endpoint.password,
-            json: opts.json)
-        try await client.connect()
-        defer { Task { await client.close() } }
-        try await runWizard(client: client, opts: opts)
+            connectOptions: GatewayConnectOptions(
+                role: "operator",
+                scopes: GatewayChannelActor.defaultOperatorConnectScopes,
+                scopesAreExplicit: true,
+                caps: [],
+                commands: [],
+                permissions: [:],
+                clientId: "openclaw-macos",
+                clientMode: "ui",
+                clientDisplayName: Host.current().localizedName ?? "OpenClaw macOS Wizard CLI",
+                allowStoredDeviceAuth: false))
+        do {
+            try await client.connect()
+            guard let generation = await client.currentConnectionGeneration() else {
+                throw WizardCliError.gatewayError("gateway not connected")
+            }
+            try await runWizard(client: client, connectionGeneration: generation, opts: opts)
+        } catch {
+            await client.shutdown()
+            if let error = error as? GatewayConnectAuthError {
+                throw WizardCliError.gatewayError(error.message)
+            }
+            throw error
+        }
+        await client.shutdown()
     } catch {
         fputs("wizard: \(error)\n", stderr)
         exit(1)
@@ -110,256 +125,43 @@ func runWizardCommand(_ args: [String]) async {
 }
 
 private func resolveWizardGatewayEndpoint(opts: WizardCliOptions, config: GatewayConfig) throws -> GatewayEndpoint {
-    if let raw = opts.url, !raw.isEmpty {
-        guard let url = URL(string: raw) else { throw WizardCliError.invalidUrl(raw) }
-        return GatewayEndpoint(
-            url: url,
-            token: resolvedToken(opts: opts, config: config),
-            password: resolvedPassword(opts: opts, config: config),
-            mode: (config.mode ?? "local").lowercased())
-    }
-
     let mode = (config.mode ?? "local").lowercased()
-    if mode == "remote" {
-        guard let raw = config.remoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            throw WizardCliError.missingRemoteUrl
-        }
-        guard let url = URL(string: raw) else { throw WizardCliError.invalidUrl(raw) }
-        return GatewayEndpoint(
-            url: url,
-            token: resolvedToken(opts: opts, config: config),
-            password: resolvedPassword(opts: opts, config: config),
-            mode: mode)
+    let raw: String
+    if let explicitURL = opts.url, !explicitURL.isEmpty {
+        raw = explicitURL
+    } else if mode == "remote" {
+        guard let remoteURL = config.remoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !remoteURL.isEmpty else { throw WizardCliError.missingRemoteUrl }
+        raw = remoteURL
+    } else {
+        raw = "ws://127.0.0.1:\(config.port ?? 18789)"
     }
-
-    let port = config.port ?? 18789
-    let host = "127.0.0.1"
-    guard let url = URL(string: "ws://\(host):\(port)") else {
-        throw WizardCliError.invalidUrl("ws://\(host):\(port)")
-    }
+    guard let url = URL(string: raw) else { throw WizardCliError.invalidUrl(raw) }
     return GatewayEndpoint(
         url: url,
-        token: resolvedToken(opts: opts, config: config),
-        password: resolvedPassword(opts: opts, config: config),
+        token: resolvedCredential(opts.token, mode: mode, local: config.token, remote: config.remoteToken),
+        password: resolvedCredential(opts.password, mode: mode, local: config.password, remote: config.remotePassword),
         mode: mode)
 }
 
-private func resolvedToken(opts: WizardCliOptions, config: GatewayConfig) -> String? {
-    if let token = opts.token, !token.isEmpty { return token }
-    if (config.mode ?? "local").lowercased() == "remote" {
-        return config.remoteToken
-    }
-    return config.token
-}
-
-private func resolvedPassword(opts: WizardCliOptions, config: GatewayConfig) -> String? {
-    if let password = opts.password, !password.isEmpty { return password }
-    if (config.mode ?? "local").lowercased() == "remote" {
-        return config.remotePassword
-    }
-    return config.password
-}
-
-actor GatewayWizardClient {
-    private enum ConnectChallengeError: Error {
-        case timeout
-    }
-
-    private let url: URL
-    private let token: String?
-    private let password: String?
-    private let json: Bool
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
-    private let session = URLSession(configuration: .default)
-    private let connectChallengeTimeoutSeconds: Double = 0.75
-    private var task: URLSessionWebSocketTask?
-
-    init(url: URL, token: String?, password: String?, json: Bool) {
-        self.url = url
-        self.token = token
-        self.password = password
-        self.json = json
-    }
-
-    func connect() async throws {
-        let socket = self.session.webSocketTask(with: self.url)
-        socket.maximumMessageSize = 16 * 1024 * 1024
-        socket.resume()
-        self.task = socket
-        try await self.sendConnect()
-    }
-
-    func close() {
-        self.task?.cancel(with: .goingAway, reason: nil)
-        self.task = nil
-    }
-
-    func request(method: String, params: [String: ProtoAnyCodable]?) async throws -> ResponseFrame {
-        guard let task = self.task else {
-            throw WizardCliError.gatewayError("gateway not connected")
-        }
-        let id = UUID().uuidString
-        let frame = RequestFrame(
-            type: "req",
-            id: id,
-            method: method,
-            params: params.map { ProtoAnyCodable($0) })
-        let data = try self.encoder.encode(frame)
-        try await task.send(.data(data))
-
-        while true {
-            let message = try await task.receive()
-            let frame = try decodeFrame(message)
-            if case let .res(res) = frame, res.id == id {
-                if res.ok == false {
-                    let msg = (res.error?["message"]?.value as? String) ?? "gateway error"
-                    throw WizardCliError.gatewayError(msg)
-                }
-                return res
-            }
-        }
-    }
-
-    func decodePayload<T: Decodable>(_ response: ResponseFrame, as _: T.Type) throws -> T {
-        guard let payload = response.payload else {
-            throw WizardCliError.decodeError("missing payload")
-        }
-        let data = try self.encoder.encode(payload)
-        return try self.decoder.decode(T.self, from: data)
-    }
-
-    private func decodeFrame(_ message: URLSessionWebSocketTask.Message) throws -> GatewayFrame {
-        let data: Data? = switch message {
-        case let .data(data): data
-        case let .string(text): text.data(using: .utf8)
-        @unknown default: nil
-        }
-        guard let data else {
-            throw WizardCliError.decodeError("empty gateway response")
-        }
-        return try self.decoder.decode(GatewayFrame.self, from: data)
-    }
-
-    private func sendConnect() async throws {
-        guard let task = self.task else {
-            throw WizardCliError.gatewayError("gateway not connected")
-        }
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-        let platform = "macos \(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
-        let clientId = "openclaw-macos"
-        let clientMode = "ui"
-        let role = "operator"
-        // Explicit scopes; gateway no longer defaults empty scopes to admin.
-        let scopes: [String] = ["operator.admin", "operator.approvals", "operator.pairing"]
-        let client: [String: ProtoAnyCodable] = [
-            "id": ProtoAnyCodable(clientId),
-            "displayName": ProtoAnyCodable(Host.current().localizedName ?? "OpenClaw macOS Wizard CLI"),
-            "version": ProtoAnyCodable("dev"),
-            "platform": ProtoAnyCodable(platform),
-            "deviceFamily": ProtoAnyCodable("Mac"),
-            "mode": ProtoAnyCodable(clientMode),
-            "instanceId": ProtoAnyCodable(UUID().uuidString),
-        ]
-
-        var params: [String: ProtoAnyCodable] = [
-            "minProtocol": ProtoAnyCodable(GATEWAY_PROTOCOL_VERSION),
-            "maxProtocol": ProtoAnyCodable(GATEWAY_PROTOCOL_VERSION),
-            "client": ProtoAnyCodable(client),
-            "caps": ProtoAnyCodable([String]()),
-            "locale": ProtoAnyCodable(Locale.preferredLanguages.first ?? Locale.current.identifier),
-            "userAgent": ProtoAnyCodable(ProcessInfo.processInfo.operatingSystemVersionString),
-            "role": ProtoAnyCodable(role),
-            "scopes": ProtoAnyCodable(scopes),
-        ]
-        if let token = self.token {
-            params["auth"] = ProtoAnyCodable(["token": ProtoAnyCodable(token)])
-        } else if let password = self.password {
-            params["auth"] = ProtoAnyCodable(["password": ProtoAnyCodable(password)])
-        }
-        let connectNonce = try await self.waitForConnectChallenge()
-        let identity = DeviceIdentityStore.loadOrCreate()
-        let signedAtMs = Int(Date().timeIntervalSince1970 * 1000)
-        let scopesValue = scopes.joined(separator: ",")
-        var payloadParts = [
-            connectNonce == nil ? "v1" : "v2",
-            identity.deviceId,
-            clientId,
-            clientMode,
-            role,
-            scopesValue,
-            String(signedAtMs),
-            self.token ?? "",
-        ]
-        if let connectNonce {
-            payloadParts.append(connectNonce)
-        }
-        let payload = payloadParts.joined(separator: "|")
-        if let signature = DeviceIdentityStore.signPayload(payload, identity: identity),
-           let publicKey = DeviceIdentityStore.publicKeyBase64Url(identity)
-        {
-            var device: [String: ProtoAnyCodable] = [
-                "id": ProtoAnyCodable(identity.deviceId),
-                "publicKey": ProtoAnyCodable(publicKey),
-                "signature": ProtoAnyCodable(signature),
-                "signedAt": ProtoAnyCodable(signedAtMs),
-            ]
-            if let connectNonce {
-                device["nonce"] = ProtoAnyCodable(connectNonce)
-            }
-            params["device"] = ProtoAnyCodable(device)
-        }
-
-        let reqId = UUID().uuidString
-        let frame = RequestFrame(
-            type: "req",
-            id: reqId,
-            method: "connect",
-            params: ProtoAnyCodable(params))
-        let data = try self.encoder.encode(frame)
-        try await task.send(.data(data))
-
-        while true {
-            let message = try await task.receive()
-            let frameResponse = try decodeFrame(message)
-            if case let .res(res) = frameResponse, res.id == reqId {
-                if res.ok == false {
-                    let msg = (res.error?["message"]?.value as? String) ?? "gateway connect failed"
-                    throw WizardCliError.gatewayError(msg)
-                }
-                _ = try self.decodePayload(res, as: HelloOk.self)
-                return
-            }
-        }
-    }
-
-    private func waitForConnectChallenge() async throws -> String? {
-        guard let task = self.task else { return nil }
+private func runWizard(
+    client: GatewayChannelActor,
+    connectionGeneration: UInt64,
+    opts: WizardCliOptions) async throws
+{
+    func request(method: String, params: [String: ProtoAnyCodable]) async throws -> Data {
         do {
-            return try await AsyncTimeout.withTimeout(
-                seconds: self.connectChallengeTimeoutSeconds,
-                onTimeout: { ConnectChallengeError.timeout },
-                operation: {
-                    while true {
-                        let message = try await task.receive()
-                        let frame = try await self.decodeFrame(message)
-                        if case let .event(evt) = frame, evt.event == "connect.challenge" {
-                            if let payload = evt.payload?.value as? [String: ProtoAnyCodable],
-                               let nonce = payload["nonce"]?.value as? String
-                            {
-                                return nonce
-                            }
-                        }
-                    }
-                })
-        } catch {
-            if error is ConnectChallengeError { return nil }
-            throw error
+            // A wizard session belongs to one socket; never replay an answer after reconnect.
+            return try await client.request(
+                method: method,
+                params: params,
+                timeoutMs: 0,
+                ifCurrentConnectionGeneration: connectionGeneration)
+        } catch let error as GatewayResponseError {
+            throw WizardCliError.gatewayError(error.message)
         }
     }
-}
 
-private func runWizard(client: GatewayWizardClient, opts: WizardCliOptions) async throws {
     var params: [String: ProtoAnyCodable] = [:]
     let mode = opts.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if mode == "local" || mode == "remote" {
@@ -369,8 +171,8 @@ private func runWizard(client: GatewayWizardClient, opts: WizardCliOptions) asyn
         params["workspace"] = ProtoAnyCodable(workspace)
     }
 
-    let startResponse = try await client.request(method: "wizard.start", params: params)
-    let startResult = try await client.decodePayload(startResponse, as: WizardStartResult.self)
+    let startResponse = try await request(method: "wizard.start", params: params)
+    let startResult = try decodeWizardResult(startResponse, as: WizardStartResult.self)
     if opts.json {
         dumpResult(startResponse)
     }
@@ -396,8 +198,15 @@ private func runWizard(client: GatewayWizardClient, opts: WizardCliOptions) asyn
                 print("Wizard complete.")
                 return
             }
+            if let error = nextResult.error, !opts.json {
+                fputs("wizard: \(error)\n", stderr)
+            }
 
-            if let step = decodeWizardStep(nextResult.step) {
+            // Gateway-executed steps (download/install progress) take no answer;
+            // echo the frame and poll, or the run stalls on input that can never
+            // advance the session.
+            var nextParams = ["sessionId": ProtoAnyCodable(sessionId)]
+            if let step = nextResult.step, wizardStepExecutor(step) != "gateway" {
                 let answer = try promptAnswer(for: step)
                 var answerPayload: [String: ProtoAnyCodable] = [
                     "stepId": ProtoAnyCodable(step.id),
@@ -405,69 +214,64 @@ private func runWizard(client: GatewayWizardClient, opts: WizardCliOptions) asyn
                 if !(answer is NSNull) {
                     answerPayload["value"] = ProtoAnyCodable(answer)
                 }
-                let response = try await client.request(
-                    method: "wizard.next",
-                    params: [
-                        "sessionId": ProtoAnyCodable(sessionId),
-                        "answer": ProtoAnyCodable(answerPayload),
-                    ])
-                nextResult = try await client.decodePayload(response, as: WizardNextResult.self)
-                if opts.json {
-                    dumpResult(response)
-                }
-            } else {
-                let response = try await client.request(
-                    method: "wizard.next",
-                    params: ["sessionId": ProtoAnyCodable(sessionId)])
-                nextResult = try await client.decodePayload(response, as: WizardNextResult.self)
-                if opts.json {
-                    dumpResult(response)
-                }
+                nextParams["answer"] = ProtoAnyCodable(answerPayload)
+            } else if let step = nextResult.step, !opts.json {
+                printWizardStepHeader(step)
+            }
+            let response = try await request(method: "wizard.next", params: nextParams)
+            nextResult = try decodeWizardResult(response, as: WizardNextResult.self)
+            if opts.json {
+                dumpResult(response)
             }
         }
     } catch WizardCliError.cancelled {
-        _ = try? await client.request(
+        _ = try? await request(
             method: "wizard.cancel",
             params: ["sessionId": ProtoAnyCodable(sessionId)])
         throw WizardCliError.cancelled
     }
 }
 
-private func dumpResult(_ response: ResponseFrame) {
-    guard let payload = response.payload else {
+private func decodeWizardResult<T: Decodable>(_ data: Data, as _: T.Type) throws -> T {
+    guard !data.isEmpty else { throw WizardCliError.decodeError("missing payload") }
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
+private func dumpResult(_ data: Data) {
+    guard let payload = try? JSONDecoder().decode(ProtoAnyCodable.self, from: data) else {
         print("{\"error\":\"missing payload\"}")
         return
     }
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let data = try? encoder.encode(payload), let text = String(data: data, encoding: .utf8) {
-        print(text)
-    }
+    printCLIJSON(payload)
 }
 
-private func promptAnswer(for step: WizardStep) throws -> Any {
-    let type = wizardStepType(step)
+private func printWizardStepHeader(_ step: WizardStep) {
     if let title = step.title, !title.isEmpty {
         print("\n\(title)")
     }
     if let message = step.message, !message.isEmpty {
         print(message)
     }
+}
+
+private func promptAnswer(for step: WizardStep) throws -> Any {
+    let type = wizardStepType(step)
+    printWizardStepHeader(step)
 
     switch type {
-    case "note":
-        _ = try readLineWithPrompt("Continue? (enter)")
-        return NSNull()
-    case "progress":
-        _ = try readLineWithPrompt("Continue? (enter)")
-        return NSNull()
     case "action":
         _ = try readLineWithPrompt("Run? (enter)")
         return true
     case "text":
         let initial = anyCodableString(step.initialvalue)
         let prompt = step.placeholder ?? "Value"
-        let value = try readLineWithPrompt("\(prompt)\(initial.isEmpty ? "" : " [\(initial)]")")
+        let value: String
+        if step.sensitive == true {
+            let sensitivePrompt = initial.isEmpty ? prompt : "\(prompt) (leave blank to keep existing)"
+            value = try readSensitiveLineWithPrompt(sensitivePrompt)
+        } else {
+            value = try readLineWithPrompt("\(prompt)\(initial.isEmpty ? "" : " [\(initial)]")")
+        }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? initial : trimmed
     case "confirm":
@@ -477,59 +281,44 @@ private func promptAnswer(for step: WizardStep) throws -> Any {
         if trimmed.isEmpty { return initial }
         return trimmed == "y" || trimmed == "yes" || trimmed == "true"
     case "select":
-        return try promptSelect(step)
+        return try promptSelect(step, multiple: false).first ?? NSNull()
     case "multiselect":
-        return try promptMultiSelect(step)
+        return try promptSelect(step, multiple: true)
     default:
         _ = try readLineWithPrompt("Continue? (enter)")
         return NSNull()
     }
 }
 
-private func promptSelect(_ step: WizardStep) throws -> Any {
-    let options = parseWizardOptions(step.options)
-    guard !options.isEmpty else { return NSNull() }
-    for (idx, option) in options.enumerated() {
-        let hint = option.hint?.isEmpty == false ? " — \(option.hint!)" : ""
-        print("  [\(idx + 1)] \(option.label)\(hint)")
-    }
-    let initialIndex = options.firstIndex(where: { anyCodableEqual($0.value, step.initialvalue) })
-    let defaultLabel = initialIndex.map { " [\($0 + 1)]" } ?? ""
-    while true {
-        let input = try readLineWithPrompt("Select one\(defaultLabel)")
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty, let initialIndex {
-            return options[initialIndex].value?.value ?? options[initialIndex].label
-        }
-        if trimmed.lowercased() == "q" { throw WizardCliError.cancelled }
-        if let number = Int(trimmed), (1...options.count).contains(number) {
-            let option = options[number - 1]
-            return option.value?.value ?? option.label
-        }
-        print("Invalid selection.")
-    }
-}
-
-private func promptMultiSelect(_ step: WizardStep) throws -> [Any] {
+private func promptSelect(_ step: WizardStep, multiple: Bool) throws -> [Any] {
     let options = parseWizardOptions(step.options)
     guard !options.isEmpty else { return [] }
     for (idx, option) in options.enumerated() {
         let hint = option.hint?.isEmpty == false ? " — \(option.hint!)" : ""
         print("  [\(idx + 1)] \(option.label)\(hint)")
     }
-    let initialValues = anyCodableArray(step.initialvalue)
-    let initialIndices = options.enumerated().compactMap { index, option in
-        initialValues.contains { anyCodableEqual($0, option.value) } ? index + 1 : nil
+    let initialIndices: [Int]
+    if multiple {
+        let initialValues = anyCodableArray(step.initialvalue)
+        initialIndices = options.enumerated().compactMap { index, option in
+            initialValues.contains { anyCodableEqual($0, option.value) } ? index + 1 : nil
+        }
+    } else {
+        initialIndices = options.firstIndex(where: { anyCodableEqual($0.value, step.initialvalue) })
+            .map { [$0 + 1] } ?? []
     }
     let defaultLabel = initialIndices.isEmpty ? "" : " [\(initialIndices.map(String.init).joined(separator: ","))]"
+    let prompt = multiple ? "Select (comma-separated)" : "Select one"
     while true {
-        let input = try readLineWithPrompt("Select (comma-separated)\(defaultLabel)")
+        let input = try readLineWithPrompt("\(prompt)\(defaultLabel)")
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if trimmed.isEmpty, multiple || !initialIndices.isEmpty {
             return initialIndices.map { options[$0 - 1].value?.value ?? options[$0 - 1].label }
         }
         if trimmed.lowercased() == "q" { throw WizardCliError.cancelled }
-        let parts = trimmed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let parts = multiple
+            ? trimmed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            : [trimmed]
         let indices = parts.compactMap { Int($0) }.filter { (1...options.count).contains($0) }
         if indices.isEmpty {
             print("Invalid selection.")
@@ -541,6 +330,31 @@ private func promptMultiSelect(_ step: WizardStep) throws -> [Any] {
 
 private func readLineWithPrompt(_ prompt: String) throws -> String {
     print("\(prompt): ", terminator: "")
+    guard let line = readLine() else {
+        throw WizardCliError.cancelled
+    }
+    return line
+}
+
+private func readSensitiveLineWithPrompt(_ prompt: String) throws -> String {
+    print("\(prompt): ", terminator: "")
+    fflush(stdout)
+
+    var original = termios()
+    guard tcgetattr(STDIN_FILENO, &original) == 0 else {
+        throw WizardCliError.gatewayError("Could not configure hidden terminal input.")
+    }
+
+    var hidden = original
+    hidden.c_lflag &= ~tcflag_t(ECHO)
+    guard tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0 else {
+        throw WizardCliError.gatewayError("Could not configure hidden terminal input.")
+    }
+    defer {
+        _ = tcsetattr(STDIN_FILENO, TCSANOW, &original)
+        print("")
+    }
+
     guard let line = readLine() else {
         throw WizardCliError.cancelled
     }

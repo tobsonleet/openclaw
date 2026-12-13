@@ -1,142 +1,270 @@
-import type { ClawdbotConfig } from "openclaw/plugin-sdk";
-import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "openclaw/plugin-sdk/account-id";
+import {
+  type OpenClawConfig as ClawdbotConfig,
+  createAccountListHelpers,
+  hasConfiguredAccountValue,
+  normalizeAccountId,
+  normalizeOptionalAccountId,
+} from "openclaw/plugin-sdk/account-resolution";
+import { coerceSecretRef } from "openclaw/plugin-sdk/secret-input";
+import { canResolveEnvSecretRefInReadOnlyPath } from "openclaw/plugin-sdk/secret-ref-readonly";
+import { normalizeOptionalString as normalizeString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type {
-  FeishuConfig,
   FeishuAccountConfig,
+  FeishuConfig,
   FeishuDomain,
   ResolvedFeishuAccount,
 } from "./types.js";
 
-/**
- * List all configured account IDs from the accounts field.
- */
-function listConfiguredAccountIds(cfg: ClawdbotConfig): string[] {
-  const accounts = (cfg.channels?.feishu as FeishuConfig)?.accounts;
-  if (!accounts || typeof accounts !== "object") {
-    return [];
+type MergedFeishuAccountConfig = FeishuConfig & FeishuAccountConfig;
+
+const {
+  listAccountIds: listFeishuAccountIds,
+  resolveDefaultAccountId: resolveDefaultFeishuAccountId,
+  resolveAccountConfig: resolveMergedFeishuAccountConfig,
+} = createAccountListHelpers<MergedFeishuAccountConfig>("feishu", {
+  allowUnlistedDefaultAccount: true,
+  omitKeys: ["defaultAccount"],
+  nestedObjectKeys: ["tools"],
+  hasImplicitDefaultAccount: (cfg) => {
+    const feishu = cfg.channels?.feishu;
+    return hasConfiguredAccountValue(feishu?.appId) && hasConfiguredAccountValue(feishu?.appSecret);
+  },
+});
+
+export { listFeishuAccountIds, resolveDefaultFeishuAccountId };
+
+type FeishuCredentialResolutionMode = "inspect" | "strict";
+type FeishuResolvedSecretRef = NonNullable<ReturnType<typeof coerceSecretRef>>;
+
+export class FeishuSecretRefUnavailableError extends Error {
+  constructor(path: string, ref: FeishuResolvedSecretRef) {
+    super(
+      `${path}: unresolved SecretRef "${ref.source}:${ref.provider}:${ref.id}". ` +
+        "Resolve this command against an active gateway runtime snapshot before reading it.",
+    );
+    this.name = "FeishuSecretRefUnavailableError";
   }
-  return Object.keys(accounts).filter(Boolean);
 }
 
-/**
- * List all Feishu account IDs.
- * If no accounts are configured, returns [DEFAULT_ACCOUNT_ID] for backward compatibility.
- */
-export function listFeishuAccountIds(cfg: ClawdbotConfig): string[] {
-  const ids = listConfiguredAccountIds(cfg);
-  if (ids.length === 0) {
-    // Backward compatibility: no accounts configured, use default
-    return [DEFAULT_ACCOUNT_ID];
+function resolveFeishuSecretLike(params: {
+  cfg?: ClawdbotConfig;
+  value: unknown;
+  path: string;
+  mode: FeishuCredentialResolutionMode;
+}): string | undefined {
+  const asString = normalizeString(params.value);
+  if (asString) {
+    return asString;
   }
-  return [...ids].toSorted((a, b) => a.localeCompare(b));
-}
 
-/**
- * Resolve the default account ID.
- */
-export function resolveDefaultFeishuAccountId(cfg: ClawdbotConfig): string {
-  const ids = listFeishuAccountIds(cfg);
-  if (ids.includes(DEFAULT_ACCOUNT_ID)) {
-    return DEFAULT_ACCOUNT_ID;
-  }
-  return ids[0] ?? DEFAULT_ACCOUNT_ID;
-}
-
-/**
- * Get the raw account-specific config.
- */
-function resolveAccountConfig(
-  cfg: ClawdbotConfig,
-  accountId: string,
-): FeishuAccountConfig | undefined {
-  const accounts = (cfg.channels?.feishu as FeishuConfig)?.accounts;
-  if (!accounts || typeof accounts !== "object") {
+  const ref = coerceSecretRef(params.value, params.cfg?.secrets?.defaults);
+  if (!ref) {
     return undefined;
   }
-  return accounts[accountId];
+
+  if (params.mode === "inspect") {
+    if (
+      ref.source === "env" &&
+      canResolveEnvSecretRefInReadOnlyPath({
+        cfg: params.cfg,
+        provider: ref.provider,
+        id: ref.id,
+      })
+    ) {
+      return normalizeString(process.env[ref.id]);
+    }
+    return undefined;
+  }
+
+  throw new FeishuSecretRefUnavailableError(params.path, ref);
 }
 
-/**
- * Merge top-level config with account-specific config.
- * Account-specific fields override top-level fields.
- */
-function mergeFeishuAccountConfig(cfg: ClawdbotConfig, accountId: string): FeishuConfig {
+function resolveFeishuBaseCredentials(
+  cfg: FeishuConfig | undefined,
+  mode: FeishuCredentialResolutionMode,
+  rootConfig?: ClawdbotConfig,
+) {
+  const appId = resolveFeishuSecretLike({
+    cfg: rootConfig,
+    value: cfg?.appId,
+    path: "channels.feishu.appId",
+    mode,
+  });
+  const appSecret = resolveFeishuSecretLike({
+    cfg: rootConfig,
+    value: cfg?.appSecret,
+    path: "channels.feishu.appSecret",
+    mode,
+  });
+
+  if (!appId || !appSecret) {
+    return null;
+  }
+
+  return {
+    appId,
+    appSecret,
+    // SDK and streaming clients must receive the same scheme-normalized destination.
+    domain: cfg?.domain?.replace(/^https:/i, "https:") ?? "feishu",
+  };
+}
+
+function resolveFeishuEventSecrets(
+  cfg: FeishuConfig | undefined,
+  mode: FeishuCredentialResolutionMode,
+  rootConfig?: ClawdbotConfig,
+) {
+  return {
+    encryptKey:
+      (cfg?.connectionMode ?? "websocket") === "webhook"
+        ? resolveFeishuSecretLike({
+            cfg: rootConfig,
+            value: cfg?.encryptKey,
+            path: "channels.feishu.encryptKey",
+            mode,
+          })
+        : normalizeString(cfg?.encryptKey),
+    verificationToken: resolveFeishuSecretLike({
+      cfg: rootConfig,
+      value: cfg?.verificationToken,
+      path: "channels.feishu.verificationToken",
+      mode,
+    }),
+  };
+}
+
+export function mergeFeishuAccountConfig(
+  cfg: ClawdbotConfig,
+  accountId: string,
+): MergedFeishuAccountConfig {
   const feishuCfg = cfg.channels?.feishu as FeishuConfig | undefined;
-
-  // Extract base config (exclude accounts field to avoid recursion)
-  const { accounts: _ignored, ...base } = feishuCfg ?? {};
-
-  // Get account-specific overrides
-  const account = resolveAccountConfig(cfg, accountId) ?? {};
-
-  // Merge: account config overrides base config
-  return { ...base, ...account } as FeishuConfig;
+  const merged = resolveMergedFeishuAccountConfig(cfg, accountId);
+  const topTools = feishuCfg?.tools;
+  if (merged.tools === undefined && topTools !== undefined) {
+    return { ...merged, tools: topTools };
+  }
+  if (topTools?.bitable === false) {
+    return {
+      ...merged,
+      tools: {
+        ...merged.tools,
+        bitable: false,
+      },
+    };
+  }
+  return merged;
 }
 
-/**
- * Resolve Feishu credentials from a config.
- */
-export function resolveFeishuCredentials(cfg?: FeishuConfig): {
+export function resolveFeishuCredentials(
+  cfg?: FeishuConfig,
+  options?: { mode?: FeishuCredentialResolutionMode; rootConfig?: ClawdbotConfig },
+): {
   appId: string;
   appSecret: string;
   encryptKey?: string;
   verificationToken?: string;
   domain: FeishuDomain;
 } | null {
-  const appId = cfg?.appId?.trim();
-  const appSecret = cfg?.appSecret?.trim();
-  if (!appId || !appSecret) {
+  const mode = options?.mode ?? "strict";
+  const base = resolveFeishuBaseCredentials(cfg, mode, options?.rootConfig);
+  if (!base) {
     return null;
   }
+  return { ...base, ...resolveFeishuEventSecrets(cfg, mode, options?.rootConfig) };
+}
+
+export function inspectFeishuCredentials(cfg?: FeishuConfig, rootConfig?: ClawdbotConfig) {
+  return resolveFeishuCredentials(cfg, { mode: "inspect", rootConfig });
+}
+
+function buildResolvedFeishuAccount(params: {
+  cfg: ClawdbotConfig;
+  accountId?: string | null;
+  baseMode: FeishuCredentialResolutionMode;
+  eventSecretMode: FeishuCredentialResolutionMode;
+}): ResolvedFeishuAccount {
+  const explicitAccountKey = normalizeString(params.accountId);
+  const accountId =
+    explicitAccountKey !== undefined
+      ? normalizeAccountId(explicitAccountKey)
+      : resolveDefaultFeishuAccountId(params.cfg);
+  const feishuCfg = params.cfg.channels?.feishu as FeishuConfig | undefined;
+
+  // Merge with the exact authored key: an explicit or default alias that matches
+  // a configured key by normalization must resolve that account's own
+  // configuration and credentials, never silently inherit the root account.
+  const merged = mergeFeishuAccountConfig(
+    params.cfg,
+    resolveListedFeishuAccountKey(params.cfg, explicitAccountKey ?? accountId),
+  );
+  const baseCreds = resolveFeishuBaseCredentials(merged, params.baseMode, params.cfg);
+  const eventSecrets = resolveFeishuEventSecrets(merged, params.eventSecretMode, params.cfg);
+
   return {
-    appId,
-    appSecret,
-    encryptKey: cfg?.encryptKey?.trim() || undefined,
-    verificationToken: cfg?.verificationToken?.trim() || undefined,
-    domain: cfg?.domain ?? "feishu",
+    accountId,
+    enabled: feishuCfg?.enabled !== false && merged.enabled !== false,
+    configured: Boolean(baseCreds),
+    name: normalizeString(merged.name),
+    appId: baseCreds?.appId,
+    appSecret: baseCreds?.appSecret,
+    encryptKey: eventSecrets.encryptKey,
+    verificationToken: eventSecrets.verificationToken,
+    domain: baseCreds?.domain ?? "feishu",
+    config: merged,
   };
 }
 
+/** Match an explicitly supplied account id to its exact configured key.
+ * Punctuation-bearing keys normalize differently from their raw spelling, so a
+ * normalized alias must map back to the configured key it matches. */
+function resolveListedFeishuAccountKey(cfg: ClawdbotConfig, accountId: string): string {
+  const trimmed = accountId.trim();
+  const listedIds = listFeishuAccountIds(cfg);
+  if (listedIds.includes(trimmed)) {
+    return trimmed;
+  }
+  const normalized = normalizeOptionalAccountId(trimmed);
+  if (!normalized) {
+    return trimmed;
+  }
+  return (
+    listedIds.find((listedId) => normalizeOptionalAccountId(listedId) === normalized) ?? trimmed
+  );
+}
+
 /**
- * Resolve a complete Feishu account with merged config.
+ * Resolve a read-only Feishu account snapshot for CLI/config surfaces.
+ * Unresolved SecretRefs are treated as unavailable instead of throwing.
  */
 export function resolveFeishuAccount(params: {
   cfg: ClawdbotConfig;
   accountId?: string | null;
 }): ResolvedFeishuAccount {
-  const accountId = normalizeAccountId(params.accountId);
-  const feishuCfg = params.cfg.channels?.feishu as FeishuConfig | undefined;
-
-  // Base enabled state (top-level)
-  const baseEnabled = feishuCfg?.enabled !== false;
-
-  // Merge configs
-  const merged = mergeFeishuAccountConfig(params.cfg, accountId);
-
-  // Account-level enabled state
-  const accountEnabled = merged.enabled !== false;
-  const enabled = baseEnabled && accountEnabled;
-
-  // Resolve credentials from merged config
-  const creds = resolveFeishuCredentials(merged);
-
-  return {
-    accountId,
-    enabled,
-    configured: Boolean(creds),
-    name: (merged as FeishuAccountConfig).name?.trim() || undefined,
-    appId: creds?.appId,
-    appSecret: creds?.appSecret,
-    encryptKey: creds?.encryptKey,
-    verificationToken: creds?.verificationToken,
-    domain: creds?.domain ?? "feishu",
-    config: merged,
-  };
+  return buildResolvedFeishuAccount({
+    ...params,
+    baseMode: "inspect",
+    eventSecretMode: "inspect",
+  });
 }
 
 /**
- * List all enabled and configured accounts.
+ * Resolve a runtime Feishu account.
+ * Required app credentials stay strict; event-only secrets can be required by callers.
  */
+export function resolveFeishuRuntimeAccount(
+  params: {
+    cfg: ClawdbotConfig;
+    accountId?: string | null;
+  },
+  options?: { requireEventSecrets?: boolean },
+): ResolvedFeishuAccount {
+  return buildResolvedFeishuAccount({
+    ...params,
+    baseMode: "strict",
+    eventSecretMode: options?.requireEventSecrets ? "strict" : "inspect",
+  });
+}
+
 export function listEnabledFeishuAccounts(cfg: ClawdbotConfig): ResolvedFeishuAccount[] {
   return listFeishuAccountIds(cfg)
     .map((accountId) => resolveFeishuAccount({ cfg, accountId }))

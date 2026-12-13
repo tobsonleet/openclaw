@@ -1,55 +1,68 @@
-export type ModelApi =
-  | "openai-completions"
-  | "openai-responses"
-  | "anthropic-messages"
-  | "google-generative-ai"
-  | "github-copilot"
-  | "bedrock-converse-stream"
-  | "ollama";
+import type { ModelInferenceCapabilities } from "@openclaw/model-catalog-core/model-catalog-types";
+import type { z } from "zod";
+import type { ModelDataMediaInputConfig } from "../../packages/llm-core/src/model-data.js";
+import type { RawModelCostConfig } from "../llm/types.js";
+import type { AgentRuntimePolicyConfig } from "./types.agents-shared.js";
+import type { ConfiguredModelProviderRequest } from "./types.provider-request.js";
+import type { SecretInput } from "./types.secrets.js";
+import type { ModelsConfigSchema } from "./zod-schema.core.js";
+import type { ModelCompatConfig } from "./zod-schema.model-compat.js";
 
-export type ModelCompatConfig = {
-  supportsStore?: boolean;
-  supportsDeveloperRole?: boolean;
-  supportsReasoningEffort?: boolean;
-  supportsUsageInStreaming?: boolean;
-  supportsStrictMode?: boolean;
-  maxTokensField?: "max_completion_tokens" | "max_tokens";
-  thinkingFormat?: "openai" | "zai" | "qwen";
-  requiresToolResultName?: boolean;
-  requiresAssistantAfterToolResult?: boolean;
-  requiresThinkingAsText?: boolean;
-  requiresMistralToolIds?: boolean;
-};
+export type { ModelCompatConfig } from "./zod-schema.model-compat.js";
 
-export type ModelProviderAuthMode = "api-key" | "aws-sdk" | "oauth" | "token";
+export {
+  MODEL_APIS,
+  MODEL_THINKING_FORMATS,
+  isModelThinkingFormat,
+  type ModelApi,
+  type SupportedThinkingFormat,
+} from "./model-config-vocabulary.js";
 
-export type ModelDefinitionConfig = {
-  id: string;
-  name: string;
-  api?: ModelApi;
+type ModelsSchemaInput = NonNullable<z.input<typeof ModelsConfigSchema>>;
+
+type ModelProviderSchemaInput = NonNullable<ModelsSchemaInput["providers"]>[string];
+
+type ModelDefinitionSchemaInput = NonNullable<ModelProviderSchemaInput["models"]>[number];
+
+export type ModelMediaInputConfig = ModelDataMediaInputConfig;
+
+export type ModelProviderAuthMode = NonNullable<ModelProviderSchemaInput["auth"]>;
+
+export type ModelProviderIconConfig = NonNullable<ModelProviderSchemaInput["icon"]>;
+
+export type ModelProviderLocalServiceConfig = NonNullable<ModelProviderSchemaInput["localService"]>;
+
+export type ModelDefinitionConfig = Omit<
+  ModelDefinitionSchemaInput,
+  "reasoning" | "input" | "cost" | "maxTokens" | "agentRuntime" | "mediaInput" | "compat"
+> & {
+  inference?: ModelInferenceCapabilities;
+  parameterCount?: number;
+  family?: string;
   reasoning: boolean;
-  input: Array<"text" | "image">;
-  cost: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-  };
-  contextWindow: number;
+  input: NonNullable<ModelDefinitionSchemaInput["input"]>;
+  cost: RawModelCostConfig;
   maxTokens: number;
-  headers?: Record<string, string>;
+  agentRuntime?: AgentRuntimePolicyConfig;
   compat?: ModelCompatConfig;
+  mediaInput?: ModelMediaInputConfig;
 };
 
-export type ModelProviderConfig = {
+export type ModelProviderConfig = Omit<
+  ModelProviderSchemaInput,
+  "baseUrl" | "models" | "apiKey" | "headers" | "request" | "agentRuntime"
+> & {
   baseUrl: string;
-  apiKey?: string;
-  auth?: ModelProviderAuthMode;
-  api?: ModelApi;
-  headers?: Record<string, string>;
-  authHeader?: boolean;
+  apiKey?: SecretInput;
+  headers?: Record<string, SecretInput>;
+  request?: ConfiguredModelProviderRequest;
+  agentRuntime?: AgentRuntimePolicyConfig;
   models: ModelDefinitionConfig[];
 };
+
+export type ModelProviderDeclarationConfig = ModelProviderConfig;
+
+export type ModelProviderConfigInput = Partial<ModelProviderConfig>;
 
 export type BedrockDiscoveryConfig = {
   enabled?: boolean;
@@ -60,8 +73,10 @@ export type BedrockDiscoveryConfig = {
   defaultMaxTokens?: number;
 };
 
-export type ModelsConfig = {
-  mode?: "merge" | "replace";
+export type ModelsConfig = Omit<ModelsSchemaInput, "providers"> & {
   providers?: Record<string, ModelProviderConfig>;
-  bedrockDiscovery?: BedrockDiscoveryConfig;
+};
+
+export type ModelsConfigInput = Omit<ModelsConfig, "providers"> & {
+  providers?: Record<string, ModelProviderConfigInput>;
 };

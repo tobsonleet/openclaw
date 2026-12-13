@@ -1,3 +1,7 @@
+import { createDedupeCache } from "../infra/dedupe.js";
+
+const inboundDropWarnings = createDedupeCache({ ttlMs: 0, maxSize: 512 });
+
 export type LogFn = (message: string) => void;
 
 export function logInboundDrop(params: {
@@ -5,9 +9,18 @@ export function logInboundDrop(params: {
   channel: string;
   reason: string;
   target?: string;
+  onceKey?: string;
+  hint?: string;
 }): void {
+  if (
+    params.onceKey !== undefined &&
+    inboundDropWarnings.check(JSON.stringify([params.channel, params.reason, params.onceKey]))
+  ) {
+    return;
+  }
   const target = params.target ? ` target=${params.target}` : "";
-  params.log(`${params.channel}: drop ${params.reason}${target}`);
+  const hint = params.hint ? `. ${params.hint}` : "";
+  params.log(`${params.channel}: drop ${params.reason}${target}${hint}`);
 }
 
 export function logTypingFailure(params: {

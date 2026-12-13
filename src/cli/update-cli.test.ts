@@ -1,649 +1,233 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig, ConfigFileSnapshot } from "../config/types.openclaw.js";
-import type { UpdateRunResult } from "../infra/update-runner.js";
-import { captureEnv } from "../test-utils/env.js";
+import { CANCEL_SYMBOL } from "@clack/core";
+import { Command } from "commander";
+import { afterAll, aroundEach, describe, expect, it, vi } from "vitest";
+import { createSqliteReadOnlyWorkerScope } from "../infra/sqlite-readonly-worker.js";
+import { withEnvAsync } from "../test-utils/env.js";
+import { createCommandResult as commandResult } from "../test-utils/npm-spec-install-test-helpers.js";
+import * as release from "../update/cli.js";
+import { withConsoleLogsRoutedToStderrForJson } from "./json-output-mode.js";
+import * as check from "./update-cli-assertions.test-support.js";
+import { createUpdateCliFixture } from "./update-cli-fixture.test-support.js";
+import * as mocks from "./update-cli-mocks.test-support.js";
+import * as cli from "./update-cli-modules.test-support.js";
 
-const confirm = vi.fn();
-const select = vi.fn();
-const spinner = vi.fn(() => ({ start: vi.fn(), stop: vi.fn() }));
-const isCancel = (value: unknown) => value === "cancel";
+await vi.hoisted(() => import("./update-cli-mocks.test-support.js"));
 
-const readPackageName = vi.fn();
-const readPackageVersion = vi.fn();
-const resolveGlobalManager = vi.fn();
-const serviceLoaded = vi.fn();
-const prepareRestartScript = vi.fn();
-const runRestartScript = vi.fn();
-
-vi.mock("@clack/prompts", () => ({
-  confirm,
-  select,
-  isCancel,
-  spinner,
-}));
-
-// Mock the update-runner module
-vi.mock("../infra/update-runner.js", () => ({
-  runGatewayUpdate: vi.fn(),
-}));
-
-vi.mock("../infra/openclaw-root.js", () => ({
-  resolveOpenClawPackageRoot: vi.fn(),
-}));
-
-vi.mock("../config/config.js", () => ({
-  readConfigFileSnapshot: vi.fn(),
-  writeConfigFile: vi.fn(),
-}));
-
-vi.mock("../infra/update-check.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../infra/update-check.js")>();
-  return {
-    ...actual,
-    checkUpdateStatus: vi.fn(),
-    fetchNpmTagVersion: vi.fn(),
-    resolveNpmChannelTag: vi.fn(),
-  };
-});
-
-vi.mock("node:child_process", async () => {
-  const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
-  return {
-    ...actual,
-    spawnSync: vi.fn(() => ({
-      pid: 0,
-      output: [],
-      stdout: "",
-      stderr: "",
-      status: 0,
-      signal: null,
-    })),
-  };
-});
-
-vi.mock("../process/exec.js", () => ({
-  runCommandWithTimeout: vi.fn(),
-}));
-
-vi.mock("./update-cli/shared.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./update-cli/shared.js")>();
-  return {
-    ...actual,
-    readPackageName,
-    readPackageVersion,
-    resolveGlobalManager,
-  };
-});
-
-vi.mock("../daemon/service.js", () => ({
-  resolveGatewayService: vi.fn(() => ({
-    isLoaded: (...args: unknown[]) => serviceLoaded(...args),
-  })),
-}));
-
-vi.mock("./update-cli/restart-helper.js", () => ({
-  prepareRestartScript: (...args: unknown[]) => prepareRestartScript(...args),
-  runRestartScript: (...args: unknown[]) => runRestartScript(...args),
-}));
-
-// Mock doctor (heavy module; should not run in unit tests)
-vi.mock("../commands/doctor.js", () => ({
-  doctorCommand: vi.fn(),
-}));
-// Mock the daemon-cli module
-vi.mock("./daemon-cli.js", () => ({
-  runDaemonRestart: vi.fn(),
-}));
-
-// Mock the runtime
-vi.mock("../runtime.js", () => ({
-  defaultRuntime: {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(),
-  },
-}));
-
-const { runGatewayUpdate } = await import("../infra/update-runner.js");
-const { resolveOpenClawPackageRoot } = await import("../infra/openclaw-root.js");
-const { readConfigFileSnapshot, writeConfigFile } = await import("../config/config.js");
-const { checkUpdateStatus, fetchNpmTagVersion, resolveNpmChannelTag } =
-  await import("../infra/update-check.js");
-const { runCommandWithTimeout } = await import("../process/exec.js");
-const { runDaemonRestart } = await import("./daemon-cli.js");
-const { doctorCommand } = await import("../commands/doctor.js");
-const { defaultRuntime } = await import("../runtime.js");
-const { updateCommand, registerUpdateCli, updateStatusCommand, updateWizardCommand } =
-  await import("./update-cli.js");
+const {
+  defaultRuntime: runtime,
+  runCommandWithTimeout: runCommand,
+  updateCommand: runUpdate,
+  updateGitRelease: gitUpdate,
+} = cli;
 
 describe("update-cli", () => {
-  let fixtureRoot = "";
-  let fixtureCount = 0;
+  // Reuse native reader imports; each request still captures fresh state and admission.
+  const inspectionWorkers = createSqliteReadOnlyWorkerScope();
+  aroundEach((runTest) => inspectionWorkers.run(runTest));
+  afterAll(() => inspectionWorkers.close());
+  const { createCaseDir, mockPackageInstallAtCaseDir, setTty, setupNonInteractiveDowngrade } =
+    createUpdateCliFixture();
 
-  const createCaseDir = async (prefix: string) => {
-    const dir = path.join(fixtureRoot, `${prefix}-${fixtureCount++}`);
-    // Tests only need a stable path; the directory does not have to exist because all I/O is mocked.
-    return dir;
-  };
+  it("disarms legacy launchd updater jobs before refusing mutating updates in Nix mode", async () => {
+    await withEnvAsync({ OPENCLAW_NIX_MODE: "1" }, async () => {
+      await expect(runUpdate({ yes: true })).rejects.toThrow("OPENCLAW_NIX_MODE=1");
+    });
 
-  beforeAll(async () => {
-    fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-update-tests-"));
+    expect(
+      mocks.launchdUpdateCleanupMocks.disableCurrentOpenClawUpdateLaunchdJob,
+    ).toHaveBeenCalledOnce();
+    check.expectNoSideEffects(gitUpdate, cli.replaceConfigFile, mocks.updateNpmInstalledPlugins);
   });
 
-  afterAll(async () => {
-    await fs.rm(fixtureRoot, { recursive: true, force: true });
+  it("delegates mutating updates when an external supervisor owns gateway lifecycle", async () => {
+    await withEnvAsync({ OPENCLAW_SUPERVISOR_MODE: "external" }, async () => {
+      await cli.invokeUpdateCli({ yes: true });
+    });
+
+    expect(runtime.exit).toHaveBeenCalledWith(1);
+    expect(mocks.runtimeCapture.error).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Use the external supervisor's update workflow so it can stop the gateway",
+      ),
+    );
+    check.expectNoSideEffects(
+      gitUpdate,
+      cli.readConfigFileSnapshot,
+      cli.replaceConfigFile,
+      mocks.updateNpmInstalledPlugins,
+    );
   });
 
-  const baseConfig = {} as OpenClawConfig;
-  const baseSnapshot: ConfigFileSnapshot = {
-    path: "/tmp/openclaw-config.json",
-    exists: true,
-    raw: "{}",
-    parsed: {},
-    resolved: baseConfig,
-    valid: true,
-    config: baseConfig,
-    issues: [],
-    warnings: [],
-    legacyIssues: [],
-  };
+  it("logs friendly hint with manual refresh command when completion cache write times out", async () => {
+    const root = createCaseDir("openclaw-completion-timeout-msg");
+    mocks.pathExists.mockResolvedValue(true);
+    vi.mocked(runCommand).mockResolvedValueOnce(
+      commandResult({ code: 124, killed: true, termination: "timeout" }),
+    );
+    vi.mocked(mocks.runtimeCapture.log).mockClear();
 
-  const setTty = (value: boolean | undefined) => {
-    Object.defineProperty(process.stdin, "isTTY", {
-      value,
-      configurable: true,
-    });
-  };
+    await cli.updateCliShared.tryWriteCompletionCache(root, false);
 
-  const setStdoutTty = (value: boolean | undefined) => {
-    Object.defineProperty(process.stdout, "isTTY", {
-      value,
-      configurable: true,
-    });
-  };
-
-  const mockPackageInstallStatus = (root: string) => {
-    vi.mocked(resolveOpenClawPackageRoot).mockResolvedValue(root);
-    vi.mocked(checkUpdateStatus).mockResolvedValue({
-      root,
-      installKind: "package",
-      packageManager: "npm",
-      deps: {
-        manager: "npm",
-        status: "ok",
-        lockfilePath: null,
-        markerPath: null,
-      },
-    });
-  };
-
-  const expectUpdateCallChannel = (channel: string) => {
-    const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-    expect(call?.channel).toBe(channel);
-    return call;
-  };
-
-  const setupNonInteractiveDowngrade = async () => {
-    const tempDir = await createCaseDir("openclaw-update");
-    setTty(false);
-    readPackageVersion.mockResolvedValue("2.0.0");
-
-    mockPackageInstallStatus(tempDir);
-    vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-      tag: "latest",
-      version: "0.0.1",
-    });
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "npm",
-      steps: [],
-      durationMs: 100,
-    });
-    vi.mocked(defaultRuntime.error).mockClear();
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    return tempDir;
-  };
-
-  beforeEach(() => {
-    confirm.mockReset();
-    select.mockReset();
-    vi.mocked(runGatewayUpdate).mockReset();
-    vi.mocked(resolveOpenClawPackageRoot).mockReset();
-    vi.mocked(readConfigFileSnapshot).mockReset();
-    vi.mocked(writeConfigFile).mockReset();
-    vi.mocked(checkUpdateStatus).mockReset();
-    vi.mocked(fetchNpmTagVersion).mockReset();
-    vi.mocked(resolveNpmChannelTag).mockReset();
-    vi.mocked(runCommandWithTimeout).mockReset();
-    vi.mocked(runDaemonRestart).mockReset();
-    vi.mocked(doctorCommand).mockReset();
-    vi.mocked(defaultRuntime.log).mockReset();
-    vi.mocked(defaultRuntime.error).mockReset();
-    vi.mocked(defaultRuntime.exit).mockReset();
-    readPackageName.mockReset();
-    readPackageVersion.mockReset();
-    resolveGlobalManager.mockReset();
-    serviceLoaded.mockReset();
-    prepareRestartScript.mockReset();
-    runRestartScript.mockReset();
-    vi.mocked(resolveOpenClawPackageRoot).mockResolvedValue(process.cwd());
-    vi.mocked(readConfigFileSnapshot).mockResolvedValue(baseSnapshot);
-    vi.mocked(fetchNpmTagVersion).mockResolvedValue({
-      tag: "latest",
-      version: "9999.0.0",
-    });
-    vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-      tag: "latest",
-      version: "9999.0.0",
-    });
-    vi.mocked(checkUpdateStatus).mockResolvedValue({
-      root: "/test/path",
-      installKind: "git",
-      packageManager: "pnpm",
-      git: {
-        root: "/test/path",
-        sha: "abcdef1234567890",
-        tag: "v1.2.3",
-        branch: "main",
-        upstream: "origin/main",
-        dirty: false,
-        ahead: 0,
-        behind: 0,
-        fetchOk: true,
-      },
-      deps: {
-        manager: "pnpm",
-        status: "ok",
-        lockfilePath: "/test/path/pnpm-lock.yaml",
-        markerPath: "/test/path/node_modules",
-      },
-      registry: {
-        latestVersion: "1.2.3",
-      },
-    });
-    vi.mocked(runCommandWithTimeout).mockResolvedValue({
-      stdout: "",
-      stderr: "",
-      code: 0,
-      signal: null,
-      killed: false,
-      termination: "exit",
-    });
-    readPackageName.mockResolvedValue("openclaw");
-    readPackageVersion.mockResolvedValue("1.0.0");
-    resolveGlobalManager.mockResolvedValue("npm");
-    serviceLoaded.mockResolvedValue(false);
-    prepareRestartScript.mockResolvedValue("/tmp/openclaw-restart-test.sh");
-    runRestartScript.mockResolvedValue(undefined);
-    setTty(false);
-    setStdoutTty(false);
+    const logOutput = check.getLogOutput();
+    expect(logOutput).toContain("timed out after 30s");
+    expect(logOutput).toContain("openclaw completion --write-state");
   });
 
-  it("exports updateCommand and registerUpdateCli", async () => {
-    expect(typeof updateCommand).toBe("function");
-    expect(typeof registerUpdateCli).toBe("function");
-    expect(typeof updateWizardCommand).toBe("function");
-  }, 20_000);
+  it.each([false, true])(
+    "renders update status before invalid config warnings with json=%s",
+    async (json) => {
+      const sourceConfig = {
+        update: { channel: "dev" as const },
+        meta: { lastTouchedVersion: "2026.7.35", lastTouchedAt: "2026-07-31T12:00:00.000Z" },
+      };
+      vi.mocked(cli.readSourceConfigBestEffort).mockResolvedValue(sourceConfig);
 
-  it("updateCommand runs update and outputs result", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      root: "/test/path",
-      before: { sha: "abc123", version: "1.0.0" },
-      after: { sha: "def456", version: "1.0.1" },
-      steps: [
-        {
-          name: "git fetch",
-          command: "git fetch",
-          cwd: "/test/path",
-          durationMs: 100,
-          exitCode: 0,
-        },
-      ],
-      durationMs: 500,
-    };
+      await cli.updateStatusCommand({ json });
 
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-
-    await updateCommand({ json: false });
-
-    expect(runGatewayUpdate).toHaveBeenCalled();
-    expect(defaultRuntime.log).toHaveBeenCalled();
-  });
-
-  it("updateStatusCommand prints table output", async () => {
-    await updateStatusCommand({ json: false });
-
-    const logs = vi.mocked(defaultRuntime.log).mock.calls.map((call) => call[0]);
-    expect(logs.join("\n")).toContain("OpenClaw update status");
-  });
-
-  it("updateStatusCommand emits JSON", async () => {
-    await updateStatusCommand({ json: true });
-
-    const last = vi.mocked(defaultRuntime.log).mock.calls.at(-1)?.[0];
-    expect(typeof last).toBe("string");
-    const parsed = JSON.parse(String(last));
-    expect(parsed.channel.value).toBe("stable");
-  });
-
-  it("defaults to dev channel for git installs when unset", async () => {
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({});
-
-    expectUpdateCallChannel("dev");
-  });
-
-  it("defaults to stable channel for package installs when unset", async () => {
-    const tempDir = await createCaseDir("openclaw-update");
-
-    mockPackageInstallStatus(tempDir);
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "npm",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({ yes: true });
-
-    const call = expectUpdateCallChannel("stable");
-    expect(call?.tag).toBe("latest");
-  });
-
-  it("uses stored beta channel when configured", async () => {
-    vi.mocked(readConfigFileSnapshot).mockResolvedValue({
-      ...baseSnapshot,
-      config: { update: { channel: "beta" } } as OpenClawConfig,
-    });
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({});
-
-    expectUpdateCallChannel("beta");
-  });
-
-  it("falls back to latest when beta tag is older than release", async () => {
-    const tempDir = await createCaseDir("openclaw-update");
-
-    mockPackageInstallStatus(tempDir);
-    vi.mocked(readConfigFileSnapshot).mockResolvedValue({
-      ...baseSnapshot,
-      config: { update: { channel: "beta" } } as OpenClawConfig,
-    });
-    vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-      tag: "latest",
-      version: "1.2.3-1",
-    });
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "npm",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({});
-
-    const call = expectUpdateCallChannel("beta");
-    expect(call?.tag).toBe("latest");
-  });
-
-  it("honors --tag override", async () => {
-    const tempDir = await createCaseDir("openclaw-update");
-
-    vi.mocked(resolveOpenClawPackageRoot).mockResolvedValue(tempDir);
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "npm",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({ tag: "next" });
-
-    const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-    expect(call?.tag).toBe("next");
-  });
-
-  it("updateCommand outputs JSON when --json is set", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(defaultRuntime.log).mockClear();
-
-    await updateCommand({ json: true });
-
-    const logCalls = vi.mocked(defaultRuntime.log).mock.calls;
-    const jsonOutput = logCalls.find((call) => {
-      try {
-        JSON.parse(call[0] as string);
-        return true;
-      } catch {
-        return false;
+      const issue = 'meta: Unrecognized key: "lastTouchedAt"';
+      if (json) {
+        expect(
+          check.requireValue(check.lastWriteJsonCall(), "update status JSON output"),
+        ).toMatchObject({
+          channel: { value: "dev", config: "dev" },
+          configWarnings: expect.arrayContaining([
+            expect.stringContaining(issue),
+            expect.stringContaining("openclaw doctor --fix"),
+          ]),
+        });
+      } else {
+        const output = check.getLogOutput();
+        expect(output).toContain("OpenClaw update status");
+        expect(output).toContain(`Warning: ${issue}`);
+        expect(output).toContain("openclaw doctor --fix");
+        expect(output.indexOf(`Warning: ${issue}`)).toBeGreaterThan(output.indexOf("Channel"));
       }
-    });
-    expect(jsonOutput).toBeDefined();
-  });
-
-  it("updateCommand exits with error on failure", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "error",
-      mode: "git",
-      reason: "rebase-failed",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateCommand({});
-
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("updateCommand restarts daemon by default", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(runDaemonRestart).mockResolvedValue(true);
-
-    await updateCommand({});
-
-    expect(runDaemonRestart).toHaveBeenCalled();
-  });
-
-  it("updateCommand continues after doctor sub-step and clears update flag", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    const envSnapshot = captureEnv(["OPENCLAW_UPDATE_IN_PROGRESS"]);
-    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
-    try {
-      delete process.env.OPENCLAW_UPDATE_IN_PROGRESS;
-      vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-      vi.mocked(runDaemonRestart).mockResolvedValue(true);
-      vi.mocked(doctorCommand).mockResolvedValue(undefined);
-      vi.mocked(defaultRuntime.log).mockClear();
-
-      await updateCommand({});
-
-      expect(doctorCommand).toHaveBeenCalledWith(
-        defaultRuntime,
-        expect.objectContaining({ nonInteractive: true }),
+      expect(cli.checkUpdateStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ useDetachedDevUpstream: true }),
       );
-      expect(process.env.OPENCLAW_UPDATE_IN_PROGRESS).toBeUndefined();
+      expect(cli.readSourceConfigBestEffort).toHaveBeenCalledOnce();
+      expect(cli.readConfigFileSnapshot).not.toHaveBeenCalled();
+      expect(sourceConfig.meta.lastTouchedAt).toBe("2026-07-31T12:00:00.000Z");
+    },
+  );
 
-      const logLines = vi.mocked(defaultRuntime.log).mock.calls.map((call) => String(call[0]));
-      expect(
-        logLines.some((line) => line.includes("Leveled up! New skills unlocked. You're welcome.")),
-      ).toBe(true);
-    } finally {
-      randomSpy.mockRestore();
-      envSnapshot.restore();
-    }
-  });
+  it.each([
+    {
+      name: "update status command invalid timeout",
+      argv: ["update", "status", "--timeout", "invalid"],
+      requireTty: false,
+      expectedError: "--timeout must be a positive integer (seconds)",
+    },
+    {
+      name: "update repair invalid timeout",
+      argv: ["update", "repair", "--timeout", "invalid"],
+      requireTty: false,
+      expectedError: "--timeout must be a positive integer (seconds)",
+    },
+    {
+      name: "update wizard requires a TTY",
+      argv: ["update", "wizard"],
+      requireTty: false,
+      expectedError:
+        "Update wizard requires a TTY. Use `openclaw update --channel <stable|extended-stable|beta|dev>` instead.",
+    },
+  ] as const)(
+    "validates update command invocation errors: $name",
+    async ({ argv, requireTty, expectedError }) => {
+      setTty(requireTty);
+      vi.mocked(runtime.error).mockClear();
+      vi.mocked(runtime.exit).mockClear();
+      const runsBefore = cli.listUpdateRuns();
+      const program = new Command();
+      cli.registerUpdateCli(program);
 
-  it("updateCommand skips restart when --no-restart is set", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
+      await program.parseAsync([...argv], { from: "user" });
 
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
+      expect(vi.mocked(runtime.error).mock.calls).toEqual([[expectedError]]);
+      expect(vi.mocked(runtime.exit).mock.calls).toEqual([[1]]);
+      expect(cli.listUpdateRuns()).toEqual(runsBefore);
+      check.expectNoSideEffects(
+        cli.readConfigFileSnapshot,
+        cli.runDaemonInstall,
+        cli.runDaemonRestart,
+      );
+    },
+  );
 
-    await updateCommand({ restart: false });
-
-    expect(runDaemonRestart).not.toHaveBeenCalled();
-  });
-
-  it("updateCommand skips success message when restart does not run", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(runDaemonRestart).mockResolvedValue(false);
-    vi.mocked(defaultRuntime.log).mockClear();
-
-    await updateCommand({ restart: true });
-
-    const logLines = vi.mocked(defaultRuntime.log).mock.calls.map((call) => String(call[0]));
-    expect(logLines.some((line) => line.includes("Daemon restarted successfully."))).toBe(false);
-  });
-
-  it("updateCommand validates timeout option", async () => {
-    vi.mocked(defaultRuntime.error).mockClear();
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateCommand({ timeout: "invalid" });
-
-    expect(defaultRuntime.error).toHaveBeenCalledWith(expect.stringContaining("timeout"));
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("persists update channel when --channel is set", async () => {
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-
-    await updateCommand({ channel: "beta" });
-
-    expect(writeConfigFile).toHaveBeenCalled();
-    const call = vi.mocked(writeConfigFile).mock.calls[0]?.[0] as {
-      update?: { channel?: string };
-    };
-    expect(call?.update?.channel).toBe("beta");
-  });
-
-  it("requires confirmation on downgrade when non-interactive", async () => {
-    await setupNonInteractiveDowngrade();
-
-    await updateCommand({});
-
-    expect(defaultRuntime.error).toHaveBeenCalledWith(
-      expect.stringContaining("Downgrade confirmation required."),
-    );
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("allows downgrade with --yes in non-interactive mode", async () => {
-    await setupNonInteractiveDowngrade();
-
-    await updateCommand({ yes: true });
-
-    expect(defaultRuntime.error).not.toHaveBeenCalledWith(
-      expect.stringContaining("Downgrade confirmation required."),
-    );
-    expect(runGatewayUpdate).toHaveBeenCalled();
-  });
-
-  it("updateWizardCommand requires a TTY", async () => {
-    setTty(false);
-    vi.mocked(defaultRuntime.error).mockClear();
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateWizardCommand({});
-
-    expect(defaultRuntime.error).toHaveBeenCalledWith(
-      expect.stringContaining("Update wizard requires a TTY"),
-    );
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("updateWizardCommand offers dev checkout and forwards selections", async () => {
-    const tempDir = await createCaseDir("openclaw-update-wizard");
-    const envSnapshot = captureEnv(["OPENCLAW_GIT_DIR"]);
+  it("routes an invalid wizard timeout to the outer JSON error owner", async () => {
+    setTty(true);
+    const previousArgv = process.argv;
+    process.argv = ["node", "openclaw", "update", "--json", "wizard", "--timeout", "invalid"];
+    const program = new Command();
+    cli.registerUpdateCli(program);
+    const runsBefore = cli.listUpdateRuns();
     try {
-      setTty(true);
-      process.env.OPENCLAW_GIT_DIR = tempDir;
-
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: "/test/path",
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
-      });
-      select.mockResolvedValue("dev");
-      confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "git",
-        steps: [],
-        durationMs: 100,
-      });
-
-      await updateWizardCommand({});
-
-      const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-      expect(call?.channel).toBe("dev");
+      await expect(
+        withConsoleLogsRoutedToStderrForJson(process.argv, () => program.parseAsync(process.argv)),
+      ).rejects.toThrow("--timeout must be a positive integer (seconds)");
     } finally {
-      envSnapshot.restore();
+      process.argv = previousArgv;
     }
+
+    expect(cli.listUpdateRuns()).toEqual(runsBefore);
+    check.expectNoSideEffects(
+      runtime.error,
+      runtime.exit,
+      runtime.writeJson,
+      cli.readConfigFileSnapshot,
+      cli.runDaemonInstall,
+      cli.runDaemonRestart,
+    );
+  });
+
+  it.each([false, true])("passes downgrade consent to the release owner (yes=%s)", async (yes) => {
+    await setupNonInteractiveDowngrade();
+    const runsBefore = cli.listUpdateRuns();
+    const runRelease = vi.spyOn(release, "runReleaseUpdateCli").mockResolvedValue(undefined);
+    await runUpdate({ yes });
+    expect(runRelease).toHaveBeenCalledWith(expect.objectContaining({ yes }));
+    expect(cli.listUpdateRuns()).toEqual(runsBefore);
+    check.expectNoSideEffects(runtime.exit, gitUpdate, cli.runDaemonInstall, cli.runDaemonRestart);
+  });
+
+  it.each(["channel", "restart"])(
+    "cancels the wizard at %s without inspecting update freshness",
+    async (prompt) => {
+      setTty(true);
+      if (prompt === "channel") {
+        mocks.select.mockResolvedValue(CANCEL_SYMBOL);
+      } else {
+        mocks.confirm.mockResolvedValue(CANCEL_SYMBOL);
+      }
+      vi.mocked(cli.checkUpdateStatus).mockRejectedValue(
+        new Error("Freshness inspection unavailable"),
+      );
+
+      await cli.updateWizardCommand();
+
+      expect(mocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Update channel" }),
+      );
+      expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Update cancelled."));
+      check.expectNoSideEffects(gitUpdate, mocks.sourceRuntimeCompletion);
+    },
+  );
+
+  it("update wizard forwards explicit consent before the subcommand", async () => {
+    await mockPackageInstallAtCaseDir();
+    setTty(true);
+    mocks.select.mockResolvedValue("beta");
+    mocks.confirm.mockResolvedValueOnce(true);
+    const runRelease = vi.spyOn(release, "runReleaseUpdateCli").mockResolvedValue(undefined);
+    const program = new Command();
+    program.exitOverride();
+    cli.registerUpdateCli(program);
+
+    await program.parseAsync(["node", "openclaw", "update", "--accept-capabilities", "wizard"]);
+
+    expect(runRelease).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: "beta", acceptCapabilities: true }),
+    );
+    expect(runtime.exit).not.toHaveBeenCalledWith(1);
   });
 });

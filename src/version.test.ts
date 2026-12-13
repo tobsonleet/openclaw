@@ -1,126 +1,114 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { createSuiteTempRootTracker } from "./test-helpers/temp-dir.js";
+import { withEnv } from "./test-utils/env.js";
 import {
-  readVersionFromBuildInfoForModuleUrl,
-  readVersionFromPackageJsonForModuleUrl,
+  VERSION,
+  readBuildIdFromBuildInfoForModuleUrl,
+  readBuildProvenanceForModuleUrl,
+  resolveCompatibilityHostVersion,
+  resolveBinaryVersion,
   resolveRuntimeServiceVersion,
-  resolveVersionFromModuleUrl,
+  resolveUsableRuntimeVersion,
 } from "./version.js";
 
-async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-version-"));
-  try {
-    return await run(dir);
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
+const versionFixtureRoot = createSuiteTempRootTracker({ prefix: "openclaw-version-" });
+
+beforeAll(() => versionFixtureRoot.setup());
+afterAll(() => versionFixtureRoot.cleanup());
+
+async function versionFixture(files: Record<string, unknown>) {
+  const root = await versionFixtureRoot.make("case");
+  await fs.mkdir(path.join(root, "dist/plugin-sdk"), { recursive: true });
+  for (const [name, value] of Object.entries(files)) {
+    await fs.writeFile(path.join(root, name), JSON.stringify(value), "utf-8");
   }
+  return pathToFileURL(path.join(root, "dist/plugin-sdk/core.js")).href;
 }
 
-function moduleUrlFrom(root: string, relativePath: string): string {
-  return pathToFileURL(path.join(root, relativePath)).href;
-}
+const sourcePackage = { name: "openclaw", version: "2" };
+it.each([
+  [{ "package.json": sourcePackage, "build-info.json": { version: "1" } }, "1"],
+  [{ "package.json": sourcePackage }, "2"],
+  [{ "package.json": { name: "other", version: "2" }, "build-info.json": { version: " " } }, "8"],
+  [undefined, "8"],
+  [undefined, "0.0.0", " "],
+] as const)("resolves version precedence: %j", async (files, expected, bundled?: string) => {
+  const moduleUrl = files ? await versionFixture(files) : "not-a-valid-url";
+  expect(resolveBinaryVersion({ moduleUrl, bundledVersion: bundled ?? "8" })).toBe(expected);
+});
 
-describe("version resolution", () => {
-  it("resolves package version from nested dist/plugin-sdk module URL", async () => {
-    await withTempDir(async (root) => {
-      await fs.mkdir(path.join(root, "dist", "plugin-sdk"), { recursive: true });
-      await fs.writeFile(
-        path.join(root, "package.json"),
-        JSON.stringify({ name: "openclaw", version: "1.2.3" }),
-        "utf-8",
-      );
-
-      const moduleUrl = moduleUrlFrom(root, "dist/plugin-sdk/index.js");
-      expect(readVersionFromPackageJsonForModuleUrl(moduleUrl)).toBe("1.2.3");
-      expect(resolveVersionFromModuleUrl(moduleUrl)).toBe("1.2.3");
-    });
+it.each([
+  { buildId: "build-a" },
+  {
+    buildId: "x".repeat(96),
+    version: "2026.10.22",
+    commit: "a".repeat(40),
+    builtAt: "2026-10-22T00:00:00.000Z",
+  },
+])("captures the first usable build record: %j", async (record) => {
+  const moduleUrl = await versionFixture({
+    "dist/build-info.json": { buildId: "x".repeat(97) },
+    "build-info.json": record,
   });
-
-  it("ignores unrelated nearby package.json files", async () => {
-    await withTempDir(async (root) => {
-      await fs.mkdir(path.join(root, "dist", "plugin-sdk"), { recursive: true });
-      await fs.writeFile(
-        path.join(root, "package.json"),
-        JSON.stringify({ name: "openclaw", version: "2.3.4" }),
-        "utf-8",
-      );
-      await fs.writeFile(
-        path.join(root, "dist", "package.json"),
-        JSON.stringify({ name: "other-package", version: "9.9.9" }),
-        "utf-8",
-      );
-
-      const moduleUrl = moduleUrlFrom(root, "dist/plugin-sdk/index.js");
-      expect(readVersionFromPackageJsonForModuleUrl(moduleUrl)).toBe("2.3.4");
-    });
+  expect(readBuildIdFromBuildInfoForModuleUrl(moduleUrl)).toBe(record.buildId);
+  // Provenance names the file that actually supplied the ID, not the first candidate found.
+  expect(readBuildProvenanceForModuleUrl(moduleUrl)).toEqual({
+    ...record,
+    buildInfoPath: await fs.realpath(fileURLToPath(new URL("../../build-info.json", moduleUrl))),
   });
+});
 
-  it("falls back to build-info when package metadata is unavailable", async () => {
-    await withTempDir(async (root) => {
-      await fs.mkdir(path.join(root, "dist", "plugin-sdk"), { recursive: true });
-      await fs.writeFile(
-        path.join(root, "build-info.json"),
-        JSON.stringify({ version: "4.5.6" }),
-        "utf-8",
-      );
+it.each([undefined, " ", "x".repeat(97)])("rejects unusable build id %s", async (buildId) => {
+  const moduleUrl = await versionFixture(
+    buildId === undefined ? {} : { "build-info.json": { version: "1", buildId } },
+  );
+  expect(readBuildProvenanceForModuleUrl(moduleUrl)).toBeNull();
+  expect(readBuildIdFromBuildInfoForModuleUrl(moduleUrl)).toBeNull();
+});
 
-      const moduleUrl = moduleUrlFrom(root, "dist/plugin-sdk/index.js");
-      expect(readVersionFromPackageJsonForModuleUrl(moduleUrl)).toBeNull();
-      expect(readVersionFromBuildInfoForModuleUrl(moduleUrl)).toBe("4.5.6");
-      expect(resolveVersionFromModuleUrl(moduleUrl)).toBe("4.5.6");
-    });
-  });
+it("captures the runtime commit from startup provenance once", async () => {
+  let commit = "aaaaaaa";
+  // mock-isolation: Pin startup provenance without probing the checkout or build environment.
+  vi.doMock("./infra/git-commit.js", () => ({ resolveLoadedCommitHash: () => commit }));
+  vi.resetModules();
+  try {
+    const runtimeVersion = await import("./version.js");
+    expect(runtimeVersion.resolveRuntimeServiceCommit()).toBe("aaaaaaa");
+    commit = "bbbbbbb";
+    expect(runtimeVersion.resolveRuntimeServiceCommit()).toBe("aaaaaaa");
+  } finally {
+    vi.doUnmock("./infra/git-commit.js");
+    vi.resetModules();
+  }
+});
 
-  it("returns null when no version metadata exists", async () => {
-    await withTempDir(async (root) => {
-      await fs.mkdir(path.join(root, "dist", "plugin-sdk"), { recursive: true });
+it.each([
+  [true, undefined, VERSION],
+  [false, undefined, "2026.3.99"],
+  [false, "2026.4.8", "2026.4.8"],
+] as const)("selects compatibility version (%s, %s)", (useProcess, override, expected) => {
+  const env = {
+    OPENCLAW_COMPATIBILITY_HOST_VERSION: override,
+    OPENCLAW_VERSION: "2026.3.99",
+    npm_package_version: "2026.3.97",
+  };
+  withEnv(env, () =>
+    expect(resolveCompatibilityHostVersion(useProcess ? undefined : env)).toBe(expected),
+  );
+});
 
-      const moduleUrl = moduleUrlFrom(root, "dist/plugin-sdk/index.js");
-      expect(readVersionFromPackageJsonForModuleUrl(moduleUrl)).toBeNull();
-      expect(readVersionFromBuildInfoForModuleUrl(moduleUrl)).toBeNull();
-      expect(resolveVersionFromModuleUrl(moduleUrl)).toBeNull();
-    });
-  });
+it("normalizes runtime version candidate for fallback handling", () => {
+  const inputs = [undefined, " \t ", " 0.0.0 ", " 2026.3.2 "];
+  const versions = inputs.map(resolveUsableRuntimeVersion);
+  expect(versions).toEqual([undefined, undefined, undefined, "2026.3.2"]);
+});
 
-  it("prefers OPENCLAW_VERSION over service and package versions", () => {
-    expect(
-      resolveRuntimeServiceVersion({
-        OPENCLAW_VERSION: "9.9.9",
-        OPENCLAW_SERVICE_VERSION: "2.2.2",
-        npm_package_version: "1.1.1",
-      }),
-    ).toBe("9.9.9");
-  });
-
-  it("uses service and package fallbacks and ignores blank env values", () => {
-    expect(
-      resolveRuntimeServiceVersion({
-        OPENCLAW_VERSION: "   ",
-        OPENCLAW_SERVICE_VERSION: "  2.0.0  ",
-        npm_package_version: "1.0.0",
-      }),
-    ).toBe("2.0.0");
-
-    expect(
-      resolveRuntimeServiceVersion({
-        OPENCLAW_VERSION: " ",
-        OPENCLAW_SERVICE_VERSION: "\t",
-        npm_package_version: " 1.0.0-package ",
-      }),
-    ).toBe("1.0.0-package");
-
-    expect(
-      resolveRuntimeServiceVersion(
-        {
-          OPENCLAW_VERSION: "",
-          OPENCLAW_SERVICE_VERSION: " ",
-          npm_package_version: "",
-        },
-        "fallback",
-      ),
-    ).toBe("fallback");
-  });
+it("prefers runtime VERSION over package markers and ignores unusable env values", () => {
+  const resolve = (OPENCLAW_VERSION: string, npm_package_version: string, fallback?: string) =>
+    resolveRuntimeServiceVersion({ OPENCLAW_VERSION, npm_package_version }, fallback);
+  expect(resolve("   ", "1.0.0", "fallback")).toBe(VERSION);
+  expect(resolve("undefined", "1.0.0-package")).toBe(VERSION);
 });

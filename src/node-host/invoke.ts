@@ -1,195 +1,192 @@
-import { spawn } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { resolveAgentConfig } from "../agents/agent-scope.js";
-import { loadConfig } from "../config/config.js";
-import { GatewayClient } from "../gateway/client.js";
+import { formatErrorStackWithMessage } from "@openclaw/normalization-core/error-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
-  addAllowlistEntry,
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { z } from "zod";
+import { validateSystemRunExecutionContext } from "../../packages/gateway-protocol/src/system-run-execution-context.js";
+import {
+  McpSdkCompatibilityError,
+  toLegacyMcpCallToolResult,
+} from "../agents/mcp-sdk-compatibility.js";
+import { DEFAULT_ASK, DEFAULT_SECURITY } from "../infra/exec-approvals-config.js";
+import {
   analyzeArgvCommand,
-  evaluateExecAllowlist,
-  evaluateShellAllowlist,
-  requiresExecApproval,
+  createExecApprovalPolicySnapshot,
+  ensureExecApprovalsSnapshot,
+  getLegacyExecApprovalsAgentError,
+  minSecurity,
+  maxAsk,
   normalizeExecApprovals,
-  mergeExecApprovalsSocketDefaults,
-  recordAllowlistUse,
-  resolveExecApprovals,
-  resolveSafeBins,
-  ensureExecApprovals,
-  readExecApprovalsSnapshot,
-  saveExecApprovals,
+  readExecApprovalsSnapshotAsync,
+  redactExecApprovals,
+  resolveAllowAlwaysPatternCoverage,
+  resolveExecApprovalsFromFile,
+  updateExecApprovals,
   type ExecAsk,
-  type ExecApprovalsFile,
-  type ExecAllowlistEntry,
   type ExecCommandSegment,
+  type ExecApprovalsFile,
+  type ExecApprovalsSnapshot,
   type ExecSecurity,
 } from "../infra/exec-approvals.js";
+import { planShellAuthorization } from "../infra/exec-authorization-plan.js";
+import { extractShellWrapperCommand } from "../infra/exec-wrapper-resolution.js";
+import { listHostDirectories } from "../infra/host-directory-listing.js";
+import { sanitizeHostExecEnv } from "../infra/host-env-security.js";
 import {
-  requestExecHostViaSocket,
-  type ExecHostRequest,
-  type ExecHostResponse,
-  type ExecHostRunResult,
-} from "../infra/exec-host.js";
-import { validateSystemRunCommandConsistency } from "../infra/system-run-command.js";
-import { runBrowserProxyCommand } from "./invoke-browser.js";
+  NODE_AGENT_CLI_CLAUDE_RUN_COMMAND,
+  NODE_DEVICE_APPS_COMMAND,
+  NODE_FS_LIST_DIR_COMMAND,
+  NODE_MCP_TOOLS_CALL_COMMAND,
+  NODE_TERMINAL_UPLOAD_COMMAND,
+  NODE_WORKER_DESKTOP_COMPUTER_COMMAND,
+} from "../infra/node-commands.js";
+import { stageTerminalUpload } from "../infra/terminal-file-upload.js";
+import { logWarn } from "../logger.js";
+import { NODE_DESKTOP_STREAM_COMMAND } from "../shared/node-desktop-stream.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import { createNodeInvokeResponder, type NodeHostClient } from "./client.js";
+import { invokeNodeWorkerComputerCommand, type NodeWorkerComputer } from "./computer-command.js";
+import { invokeNodeDesktopStream } from "./desktop-stream-command.js";
+import {
+  handleClaudeCliNodeInvoke,
+  type NodeHostInvokeRuntime,
+} from "./invoke-agent-cli-claude-handler.js";
+import { invokeDeviceApps } from "./invoke-device-apps.js";
+import { boundMcpToolResultPayload } from "./invoke-mcp-result.js";
+import { decodeNodeInvokeParams as decodeParams } from "./invoke-payload.js";
+import { withNodeHostPluginInvocation } from "./invoke-plugin-context.js";
+import { runCommand } from "./invoke-run-command.js";
+import {
+  buildSystemRunApprovalPlan,
+  buildSystemRunPrepareCoverageEnv,
+} from "./invoke-system-run-plan.js";
+import { handleSystemRunInvoke, resolveEffectiveSystemRunExecPolicy } from "./invoke-system-run.js";
+import type { NodeInvokeRequestPayload, SystemRunParams } from "./invoke-types.js";
+import { NodeHostMcpError, type NodeHostMcpManager } from "./mcp.js";
+import { buildNodeEventParams } from "./node-event-params.js";
+import type { NodeWorkerBundleInstallerControl } from "./node-worker-bundle-installer.js";
+import type { NodeWorkerMcpSession } from "./node-worker-mcp.js";
+import { invokeNodeWorkerSupervisorCommand } from "./node-worker-supervisor-commands.js";
+import type { NodeWorkerSupervisorControl } from "./node-worker-supervisor-contract.js";
+import type { NodeWorkerWorkspaceRuntime } from "./node-worker-workspace.js";
+import { invokeRegisteredNodeHostCommand as invokePlugin } from "./plugin-node-host.js";
+import { preferMacAppExecHost } from "./runtime-manifest.js";
+import type { SkillBinsProvider } from "./runtime-skill-bins.js";
+import { resolveNodeHostedSkillDirectory } from "./skills.js";
 
-const OUTPUT_CAP = 200_000;
-const OUTPUT_EVENT_TAIL = 20_000;
+const MCP_ERROR_MESSAGE_MAX_CHARS = 1_024;
+
 const DEFAULT_NODE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-const execHostEnforced = process.env.OPENCLAW_NODE_EXEC_HOST?.trim().toLowerCase() === "app";
-const execHostFallbackAllowed =
-  process.env.OPENCLAW_NODE_EXEC_FALLBACK?.trim().toLowerCase() !== "0";
-
-const blockedEnvKeys = new Set([
-  "NODE_OPTIONS",
-  "PYTHONHOME",
-  "PYTHONPATH",
-  "PERL5LIB",
-  "PERL5OPT",
-  "RUBYOPT",
-]);
-
-const blockedEnvPrefixes = ["DYLD_", "LD_"];
-
-type SystemRunParams = {
-  command: string[];
-  rawCommand?: string | null;
-  cwd?: string | null;
-  env?: Record<string, string>;
-  timeoutMs?: number | null;
-  needsScreenRecording?: boolean | null;
-  agentId?: string | null;
-  sessionKey?: string | null;
-  approved?: boolean | null;
-  approvalDecision?: string | null;
-  runId?: string | null;
+type NodeHostPrivateInvokeRuntime = NodeHostInvokeRuntime & {
+  canReportAbortedFailure?: (error: unknown) => boolean;
+  flushPluginCommandIo?: () => Promise<void>;
+  workerBundleInstaller?: NodeWorkerBundleInstallerControl;
+  workerSupervisor?: NodeWorkerSupervisorControl;
+  localMcp?: NodeWorkerMcpSession;
+  workerWorkspace?: NodeWorkerWorkspaceRuntime;
+  workerComputer?: NodeWorkerComputer;
 };
 
-type SystemWhichParams = {
-  bins: string[];
-};
+type McpToolsCallParams = ReturnType<typeof decodeMcpToolsCallParams>;
 
 type SystemExecApprovalsSetParams = {
   file: ExecApprovalsFile;
   baseHash?: string | null;
 };
 
-type ExecApprovalsSnapshot = {
-  path: string;
-  exists: boolean;
-  hash: string;
-  file: ExecApprovalsFile;
+type SystemRunPrepareParams = Parameters<typeof buildSystemRunApprovalPlan>[0] & {
+  security?: ExecSecurity;
+  ask?: ExecAsk;
+  env?: Record<string, string> | null;
+  executionContext?: unknown;
+  strictInlineEval?: unknown;
 };
 
-type RunResult = {
-  exitCode?: number;
-  timedOut: boolean;
-  success: boolean;
-  stdout: string;
-  stderr: string;
-  error?: string | null;
-  truncated: boolean;
-};
-
-type ExecEventPayload = {
-  sessionKey: string;
-  runId: string;
-  host: string;
-  command?: string;
-  exitCode?: number;
-  timedOut?: boolean;
-  success?: boolean;
-  output?: string;
-  reason?: string;
-};
-
-export type NodeInvokeRequestPayload = {
-  id: string;
-  nodeId: string;
-  command: string;
-  paramsJSON?: string | null;
-  timeoutMs?: number | null;
-  idempotencyKey?: string | null;
-};
-
-export type SkillBinsProvider = {
-  current(force?: boolean): Promise<Set<string>>;
-};
-
-function resolveExecSecurity(value?: string): ExecSecurity {
-  return value === "deny" || value === "allowlist" || value === "full" ? value : "allowlist";
+function resolveNodeSkillCwdParam<T extends { cwd?: unknown }>(params: T, nodeId: string): T {
+  if (typeof params.cwd !== "string") {
+    return params;
+  }
+  const resolved = resolveNodeHostedSkillDirectory(params.cwd, nodeId);
+  return resolved ? { ...params, cwd: resolved } : params;
 }
 
-function isCmdExeInvocation(argv: string[]): boolean {
-  const token = argv[0]?.trim();
-  if (!token) {
-    return false;
+async function buildSystemRunAllowAlwaysCoverage(params: {
+  argv: string[];
+  rawCommand?: string | null;
+  cwd: string | null | undefined;
+  env: Record<string, string> | undefined;
+  strictInlineEval?: boolean;
+}) {
+  const cwd = params.cwd ?? undefined;
+  const shellWrapper = extractShellWrapperCommand(params.argv, params.rawCommand);
+  let segments: ExecCommandSegment[];
+  let complete = true;
+  if (shellWrapper.isWrapper) {
+    if (!shellWrapper.command) {
+      return { complete: false, patterns: [] };
+    }
+    const authorizationPlan = await planShellAuthorization({
+      command: shellWrapper.command,
+      cwd,
+      env: params.env,
+      platform: process.platform,
+    });
+    if (!authorizationPlan.ok) {
+      return { complete: false, patterns: [] };
+    }
+    const candidates = authorizationPlan.groups.flatMap((group) => group.candidates);
+    segments = candidates
+      .filter((candidate) => candidate.allowAlways)
+      .map((candidate) => candidate.sourceSegment);
+    complete = segments.length === candidates.length;
+  } else {
+    const analysis = await analyzeArgvCommand({ argv: params.argv, cwd, env: params.env });
+    if (!analysis.ok) {
+      return { complete: false, patterns: [] };
+    }
+    segments = analysis.segments;
   }
-  const base = path.win32.basename(token).toLowerCase();
-  return base === "cmd.exe" || base === "cmd";
+  const coverage = await resolveAllowAlwaysPatternCoverage({
+    segments,
+    cwd,
+    env: params.env,
+    platform: process.platform,
+    strictInlineEval: params.strictInlineEval,
+  });
+  return { ...coverage, complete: coverage.complete && complete };
+}
+
+export type { NodeInvokeRequestPayload } from "./invoke-types.js";
+
+function resolveExecSecurity(value?: string): ExecSecurity {
+  return value === "deny" || value === "allowlist" || value === "full" ? value : DEFAULT_SECURITY;
 }
 
 function resolveExecAsk(value?: string): ExecAsk {
-  return value === "off" || value === "on-miss" || value === "always" ? value : "on-miss";
-}
-
-export function sanitizeEnv(
-  overrides?: Record<string, string> | null,
-): Record<string, string> | undefined {
-  if (!overrides) {
-    return undefined;
-  }
-  const merged = { ...process.env } as Record<string, string>;
-  for (const [rawKey, value] of Object.entries(overrides)) {
-    const key = rawKey.trim();
-    if (!key) {
-      continue;
-    }
-    const upper = key.toUpperCase();
-    // PATH is part of the security boundary (command resolution + safe-bin checks). Never allow
-    // request-scoped PATH overrides from agents/gateways.
-    if (upper === "PATH") {
-      continue;
-    }
-    if (blockedEnvKeys.has(upper)) {
-      continue;
-    }
-    if (blockedEnvPrefixes.some((prefix) => upper.startsWith(prefix))) {
-      continue;
-    }
-    merged[key] = value;
-  }
-  return merged;
-}
-
-function truncateOutput(raw: string, maxChars: number): { text: string; truncated: boolean } {
-  if (raw.length <= maxChars) {
-    return { text: raw, truncated: false };
-  }
-  return { text: `... (truncated) ${raw.slice(raw.length - maxChars)}`, truncated: true };
-}
-
-function redactExecApprovals(file: ExecApprovalsFile): ExecApprovalsFile {
-  const socketPath = file.socket?.path?.trim();
-  return {
-    ...file,
-    socket: socketPath ? { path: socketPath } : undefined,
-  };
+  return value === "off" || value === "on-miss" || value === "always" ? value : DEFAULT_ASK;
 }
 
 function requireExecApprovalsBaseHash(
   params: SystemExecApprovalsSetParams,
   snapshot: ExecApprovalsSnapshot,
 ) {
+  const baseHash = typeof params.baseHash === "string" ? params.baseHash.trim() : "";
   if (!snapshot.exists) {
+    if (baseHash && baseHash !== snapshot.hash) {
+      throw new Error("INVALID_REQUEST: exec approvals changed; reload and retry");
+    }
     return;
   }
   if (!snapshot.hash) {
     throw new Error("INVALID_REQUEST: exec approvals base hash unavailable; reload and retry");
   }
-  const baseHash = typeof params.baseHash === "string" ? params.baseHash.trim() : "";
   if (!baseHash) {
     throw new Error("INVALID_REQUEST: exec approvals base hash required; reload and retry");
   }
@@ -198,721 +195,488 @@ function requireExecApprovalsBaseHash(
   }
 }
 
-async function runCommand(
-  argv: string[],
-  cwd: string | undefined,
-  env: Record<string, string> | undefined,
-  timeoutMs: number | undefined,
-): Promise<RunResult> {
-  return await new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let outputLen = 0;
-    let truncated = false;
-    let timedOut = false;
-    let settled = false;
-
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    const onChunk = (chunk: Buffer, target: "stdout" | "stderr") => {
-      if (outputLen >= OUTPUT_CAP) {
-        truncated = true;
-        return;
-      }
-      const remaining = OUTPUT_CAP - outputLen;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      const str = slice.toString("utf8");
-      outputLen += slice.length;
-      if (target === "stdout") {
-        stdout += str;
-      } else {
-        stderr += str;
-      }
-      if (chunk.length > remaining) {
-        truncated = true;
-      }
-    };
-
-    child.stdout?.on("data", (chunk) => onChunk(chunk as Buffer, "stdout"));
-    child.stderr?.on("data", (chunk) => onChunk(chunk as Buffer, "stderr"));
-
-    let timer: NodeJS.Timeout | undefined;
-    if (timeoutMs && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, timeoutMs);
-    }
-
-    const finalize = (exitCode?: number, error?: string | null) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      resolve({
-        exitCode,
-        timedOut,
-        success: exitCode === 0 && !timedOut && !error,
-        stdout,
-        stderr,
-        error: error ?? null,
-        truncated,
-      });
-    };
-
-    child.on("error", (err) => {
-      finalize(undefined, err.message);
-    });
-    child.on("exit", (code) => {
-      finalize(code === null ? undefined : code, null);
-    });
-  });
-}
-
-function resolveEnvPath(env?: Record<string, string>): string[] {
-  const raw =
-    env?.PATH ??
-    (env as Record<string, string>)?.Path ??
-    process.env.PATH ??
-    process.env.Path ??
-    DEFAULT_NODE_PATH;
-  return raw.split(path.delimiter).filter(Boolean);
-}
-
-function resolveExecutable(bin: string, env?: Record<string, string>) {
-  if (bin.includes("/") || bin.includes("\\")) {
-    return null;
-  }
+async function handleSystemWhich(rawBins: unknown[], env?: Record<string, string>) {
   const extensions =
     process.platform === "win32"
-      ? (process.env.PATHEXT ?? process.env.PathExt ?? ".EXE;.CMD;.BAT;.COM")
+      ? (
+          env?.PATHEXT ??
+          env?.PathExt ??
+          env?.Pathext ??
+          process.env.PATHEXT ??
+          process.env.PathExt ??
+          ".EXE;.CMD;.BAT;.COM"
+        )
           .split(";")
-          .map((ext) => ext.toLowerCase())
+          .map((ext) => normalizeLowercaseStringOrEmpty(ext))
       : [""];
-  for (const dir of resolveEnvPath(env)) {
-    for (const ext of extensions) {
-      const candidate = path.join(dir, bin + ext);
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
-}
-
-async function handleSystemWhich(params: SystemWhichParams, env?: Record<string, string>) {
-  const bins = params.bins.map((bin) => bin.trim()).filter(Boolean);
+  const envPath =
+    env?.PATH ?? env?.Path ?? process.env.PATH ?? process.env.Path ?? DEFAULT_NODE_PATH;
+  const directories = envPath.split(path.delimiter).filter(Boolean);
   const found: Record<string, string> = {};
-  for (const bin of bins) {
-    const path = resolveExecutable(bin, env);
-    if (path) {
-      found[bin] = path;
+  bins: for (const bin of normalizeStringEntries(rawBins)) {
+    if (bin.includes("/") || bin.includes("\\")) {
+      continue;
+    }
+    for (const dir of directories) {
+      for (const ext of extensions) {
+        const candidate = path.join(dir, bin + ext);
+        if (fs.existsSync(candidate)) {
+          found[bin] = candidate;
+          continue bins;
+        }
+      }
     }
   }
   return { bins: found };
 }
 
-function buildExecEventPayload(payload: ExecEventPayload): ExecEventPayload {
-  if (!payload.output) {
-    return payload;
-  }
-  const trimmed = payload.output.trim();
-  if (!trimmed) {
-    return payload;
-  }
-  const { text } = truncateOutput(trimmed, OUTPUT_EVENT_TAIL);
-  return { ...payload, output: text };
+function classifyExecApprovalsStorageError(err: unknown): "TIMEOUT" | "UNAVAILABLE" {
+  const errorCode = err && typeof err === "object" && "code" in err ? err.code : null;
+  return errorCode === "file_lock_timeout" ? "TIMEOUT" : "UNAVAILABLE";
 }
 
-async function sendExecFinishedEvent(params: {
-  client: GatewayClient;
-  sessionKey: string;
-  runId: string;
-  cmdText: string;
-  result: {
-    stdout?: string;
-    stderr?: string;
-    error?: string | null;
-    exitCode?: number | null;
-    timedOut?: boolean;
-    success?: boolean;
+function createNodeHostInvocationClient(
+  client: NodeHostClient,
+  signal: AbortSignal | undefined,
+): NodeHostClient {
+  if (!signal) {
+    return client;
+  }
+  return {
+    get serverCapabilities() {
+      return client.serverCapabilities;
+    },
+    async request<T = Record<string, unknown>>(
+      method: string,
+      params?: unknown,
+      opts?: Parameters<NodeHostClient["request"]>[2],
+    ): Promise<T> {
+      if (
+        signal.aborted &&
+        (method === "node.invoke.result" ||
+          method === "node.invoke.progress" ||
+          method === "node.event")
+      ) {
+        return {} as T;
+      }
+      return opts === undefined
+        ? await client.request<T>(method, params)
+        : await client.request<T>(method, params, opts);
+    },
   };
-}) {
-  const combined = [params.result.stdout, params.result.stderr, params.result.error]
-    .filter(Boolean)
-    .join("\n");
-  await sendNodeEvent(
-    params.client,
-    "exec.finished",
-    buildExecEventPayload({
-      sessionKey: params.sessionKey,
-      runId: params.runId,
-      host: "node",
-      command: params.cmdText,
-      exitCode: params.result.exitCode ?? undefined,
-      timedOut: params.result.timedOut,
-      success: params.result.success,
-      output: combined,
-    }),
-  );
-}
-
-async function runViaMacAppExecHost(params: {
-  approvals: ReturnType<typeof resolveExecApprovals>;
-  request: ExecHostRequest;
-}): Promise<ExecHostResponse | null> {
-  const { approvals, request } = params;
-  return await requestExecHostViaSocket({
-    socketPath: approvals.socketPath,
-    token: approvals.token,
-    request,
-  });
 }
 
 export async function handleInvoke(
   frame: NodeInvokeRequestPayload,
-  client: GatewayClient,
+  client: NodeHostClient,
   skillBins: SkillBinsProvider,
+  mcpManager?: NodeHostMcpManager,
+  runtime: NodeHostPrivateInvokeRuntime = {},
 ) {
-  const command = String(frame.command ?? "");
-  if (command === "system.execApprovals.get") {
-    try {
-      ensureExecApprovals();
-      const snapshot = readExecApprovalsSnapshot();
-      const payload: ExecApprovalsSnapshot = {
-        path: snapshot.path,
-        exists: snapshot.exists,
-        hash: snapshot.hash,
-        file: redactExecApprovals(snapshot.file),
-      };
-      await sendInvokeResult(client, frame, {
-        ok: true,
-        payloadJSON: JSON.stringify(payload),
-      });
-    } catch (err) {
-      const message = String(err);
-      const code = message.toLowerCase().includes("timed out") ? "TIMEOUT" : "INVALID_REQUEST";
-      await sendInvokeResult(client, frame, {
-        ok: false,
-        error: { code, message },
-      });
-    }
-    return;
-  }
-
-  if (command === "system.execApprovals.set") {
-    try {
-      const params = decodeParams<SystemExecApprovalsSetParams>(frame.paramsJSON);
-      if (!params.file || typeof params.file !== "object") {
-        throw new Error("INVALID_REQUEST: exec approvals file required");
-      }
-      ensureExecApprovals();
-      const snapshot = readExecApprovalsSnapshot();
-      requireExecApprovalsBaseHash(params, snapshot);
-      const normalized = normalizeExecApprovals(params.file);
-      const next = mergeExecApprovalsSocketDefaults({ normalized, current: snapshot.file });
-      saveExecApprovals(next);
-      const nextSnapshot = readExecApprovalsSnapshot();
-      const payload: ExecApprovalsSnapshot = {
-        path: nextSnapshot.path,
-        exists: nextSnapshot.exists,
-        hash: nextSnapshot.hash,
-        file: redactExecApprovals(nextSnapshot.file),
-      };
-      await sendInvokeResult(client, frame, {
-        ok: true,
-        payloadJSON: JSON.stringify(payload),
-      });
-    } catch (err) {
-      await sendInvokeResult(client, frame, {
-        ok: false,
-        error: { code: "INVALID_REQUEST", message: String(err) },
-      });
-    }
-    return;
-  }
-
-  if (command === "system.which") {
-    try {
-      const params = decodeParams<SystemWhichParams>(frame.paramsJSON);
-      if (!Array.isArray(params.bins)) {
-        throw new Error("INVALID_REQUEST: bins required");
-      }
-      const env = sanitizeEnv(undefined);
-      const payload = await handleSystemWhich(params, env);
-      await sendInvokeResult(client, frame, {
-        ok: true,
-        payloadJSON: JSON.stringify(payload),
-      });
-    } catch (err) {
-      await sendInvokeResult(client, frame, {
-        ok: false,
-        error: { code: "INVALID_REQUEST", message: String(err) },
-      });
-    }
-    return;
-  }
-
-  if (command === "browser.proxy") {
-    try {
-      const payload = await runBrowserProxyCommand(frame.paramsJSON);
-      await sendInvokeResult(client, frame, {
-        ok: true,
-        payloadJSON: payload,
-      });
-    } catch (err) {
-      await sendInvokeResult(client, frame, {
-        ok: false,
-        error: { code: "INVALID_REQUEST", message: String(err) },
-      });
-    }
-    return;
-  }
-
-  if (command !== "system.run") {
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "UNAVAILABLE", message: "command not supported" },
-    });
-    return;
-  }
-
-  let params: SystemRunParams;
+  const invocationClient = createNodeHostInvocationClient(client, runtime.signal);
   try {
-    params = decodeParams<SystemRunParams>(frame.paramsJSON);
-  } catch (err) {
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "INVALID_REQUEST", message: String(err) },
+    const command = frame.command ?? "";
+    const response = createNodeInvokeResponder(invocationClient, frame);
+    if (
+      (command === NODE_WORKER_DESKTOP_COMPUTER_COMMAND && !runtime.workerComputer) ||
+      (runtime.workerComputer && (command === "screen.snapshot" || command === "computer.act"))
+    ) {
+      await response.error("UNAVAILABLE", "computer command is unavailable on this node transport");
+      return;
+    }
+    const workerSupervisorResult = await invokeNodeWorkerSupervisorCommand({
+      command,
+      paramsJSON: frame.paramsJSON,
+      bundleInstaller: runtime.workerBundleInstaller,
+      supervisor: runtime.workerSupervisor,
+      localMcp: runtime.localMcp,
+      workspace: runtime.workerWorkspace,
+      gatewayUrl: runtime.gatewayUrl,
+      gatewayTlsFingerprint: runtime.gatewayTlsFingerprint,
+      gatewayCloudflareAccess: runtime.gatewayCloudflareAccess,
+      signal: runtime.signal,
     });
-    return;
-  }
-
-  if (!Array.isArray(params.command) || params.command.length === 0) {
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "INVALID_REQUEST", message: "command required" },
-    });
-    return;
-  }
-
-  const argv = params.command.map((item) => String(item));
-  const rawCommand = typeof params.rawCommand === "string" ? params.rawCommand.trim() : "";
-  const consistency = validateSystemRunCommandConsistency({
-    argv,
-    rawCommand: rawCommand || null,
-  });
-  if (!consistency.ok) {
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "INVALID_REQUEST", message: consistency.message },
-    });
-    return;
-  }
-
-  const shellCommand = consistency.shellCommand;
-  const cmdText = consistency.cmdText;
-  const agentId = params.agentId?.trim() || undefined;
-  const cfg = loadConfig();
-  const agentExec = agentId ? resolveAgentConfig(cfg, agentId)?.tools?.exec : undefined;
-  const configuredSecurity = resolveExecSecurity(agentExec?.security ?? cfg.tools?.exec?.security);
-  const configuredAsk = resolveExecAsk(agentExec?.ask ?? cfg.tools?.exec?.ask);
-  const approvals = resolveExecApprovals(agentId, {
-    security: configuredSecurity,
-    ask: configuredAsk,
-  });
-  const security = approvals.agent.security;
-  const ask = approvals.agent.ask;
-  const autoAllowSkills = approvals.agent.autoAllowSkills;
-  const sessionKey = params.sessionKey?.trim() || "node";
-  const runId = params.runId?.trim() || crypto.randomUUID();
-  const env = sanitizeEnv(params.env ?? undefined);
-  const safeBins = resolveSafeBins(agentExec?.safeBins ?? cfg.tools?.exec?.safeBins);
-  const bins = autoAllowSkills ? await skillBins.current() : new Set<string>();
-  let analysisOk = false;
-  let allowlistMatches: ExecAllowlistEntry[] = [];
-  let allowlistSatisfied = false;
-  let segments: ExecCommandSegment[] = [];
-  if (shellCommand) {
-    const allowlistEval = evaluateShellAllowlist({
-      command: shellCommand,
-      allowlist: approvals.allowlist,
-      safeBins,
-      cwd: params.cwd ?? undefined,
-      env,
-      skillBins: bins,
-      autoAllowSkills,
-      platform: process.platform,
-    });
-    analysisOk = allowlistEval.analysisOk;
-    allowlistMatches = allowlistEval.allowlistMatches;
-    allowlistSatisfied =
-      security === "allowlist" && analysisOk ? allowlistEval.allowlistSatisfied : false;
-    segments = allowlistEval.segments;
-  } else {
-    const analysis = analyzeArgvCommand({ argv, cwd: params.cwd ?? undefined, env });
-    const allowlistEval = evaluateExecAllowlist({
-      analysis,
-      allowlist: approvals.allowlist,
-      safeBins,
-      cwd: params.cwd ?? undefined,
-      skillBins: bins,
-      autoAllowSkills,
-    });
-    analysisOk = analysis.ok;
-    allowlistMatches = allowlistEval.allowlistMatches;
-    allowlistSatisfied =
-      security === "allowlist" && analysisOk ? allowlistEval.allowlistSatisfied : false;
-    segments = analysis.segments;
-  }
-  const isWindows = process.platform === "win32";
-  const cmdInvocation = shellCommand
-    ? isCmdExeInvocation(segments[0]?.argv ?? [])
-    : isCmdExeInvocation(argv);
-  if (security === "allowlist" && isWindows && cmdInvocation) {
-    analysisOk = false;
-    allowlistSatisfied = false;
-  }
-
-  const useMacAppExec = process.platform === "darwin";
-  if (useMacAppExec) {
-    const approvalDecision =
-      params.approvalDecision === "allow-once" || params.approvalDecision === "allow-always"
-        ? params.approvalDecision
-        : null;
-    const execRequest: ExecHostRequest = {
-      command: argv,
-      rawCommand: rawCommand || shellCommand || null,
-      cwd: params.cwd ?? null,
-      env: params.env ?? null,
-      timeoutMs: params.timeoutMs ?? null,
-      needsScreenRecording: params.needsScreenRecording ?? null,
-      agentId: agentId ?? null,
-      sessionKey: sessionKey ?? null,
-      approvalDecision,
-    };
-    const response = await runViaMacAppExecHost({ approvals, request: execRequest });
-    if (!response) {
-      if (execHostEnforced || !execHostFallbackAllowed) {
-        await sendNodeEvent(
-          client,
-          "exec.denied",
-          buildExecEventPayload({
-            sessionKey,
-            runId,
-            host: "node",
-            command: cmdText,
-            reason: "companion-unavailable",
-          }),
-        );
-        await sendInvokeResult(client, frame, {
-          ok: false,
-          error: {
-            code: "UNAVAILABLE",
-            message: "COMPANION_APP_UNAVAILABLE: macOS app exec host unreachable",
-          },
+    const result = workerSupervisorResult.handled
+      ? workerSupervisorResult
+      : command === NODE_DEVICE_APPS_COMMAND
+        ? await invokeDeviceApps({
+            paramsJSON: frame.paramsJSON,
+            sharingEnabled: runtime.installedAppsSharingEnabled === true,
+          })
+        : undefined;
+    if (result) {
+      if (result.ok) {
+        await response.json(result.payload);
+      } else {
+        await response.error(result.code, result.message);
+      }
+      return;
+    }
+    if (command === NODE_DESKTOP_STREAM_COMMAND) {
+      try {
+        await invokeNodeDesktopStream({
+          paramsJSON: frame.paramsJSON,
+          gatewayUrl: runtime.gatewayUrl,
+          gatewayTlsFingerprint: runtime.gatewayTlsFingerprint,
+          gatewayCloudflareAccess: runtime.gatewayCloudflareAccess,
+          config: runtime.desktopHostConfig,
+          signal: runtime.signal,
+          emitStatus: runtime.emitProgress,
         });
+        await response.json({ status: "closed" });
+      } catch (error) {
+        await response.error(
+          "UNAVAILABLE",
+          error instanceof Error ? error.message : "desktop stream unavailable",
+        );
+      }
+      return;
+    }
+    if (command === "system.execApprovals.get") {
+      let includeResolvedDefaults = false;
+      try {
+        if (frame.paramsJSON != null) {
+          const params = decodeParams<unknown>(frame.paramsJSON);
+          if (
+            !isRecord(params) ||
+            (params.includeResolvedDefaults !== undefined &&
+              typeof params.includeResolvedDefaults !== "boolean")
+          ) {
+            throw new Error("INVALID_REQUEST: includeResolvedDefaults must be boolean");
+          }
+          includeResolvedDefaults = params.includeResolvedDefaults === true;
+        }
+      } catch (err) {
+        await response.invalid(err);
         return;
       }
-    } else if (!response.ok) {
-      const reason = response.error.reason ?? "approval-required";
-      await sendNodeEvent(
-        client,
-        "exec.denied",
-        buildExecEventPayload({
-          sessionKey,
-          runId,
-          host: "node",
-          command: cmdText,
-          reason,
-        }),
-      );
-      await sendInvokeResult(client, frame, {
-        ok: false,
-        error: { code: "UNAVAILABLE", message: response.error.message },
-      });
-      return;
-    } else {
-      const result: ExecHostRunResult = response.payload;
-      await sendExecFinishedEvent({ client, sessionKey, runId, cmdText, result });
-      await sendInvokeResult(client, frame, {
-        ok: true,
-        payloadJSON: JSON.stringify(result),
-      });
+      try {
+        const snapshot = await ensureExecApprovalsSnapshot(() => runtime.signal?.throwIfAborted());
+        const payload = {
+          ...redactExecApprovals(snapshot),
+          ...(includeResolvedDefaults
+            ? { resolvedDefaults: resolveExecApprovalsFromFile({ file: snapshot.file }).defaults }
+            : {}),
+        };
+        await response.json(payload);
+      } catch (err) {
+        await response.error(classifyExecApprovalsStorageError(err), String(err));
+      }
       return;
     }
-  }
 
-  if (security === "deny") {
-    await sendNodeEvent(
-      client,
-      "exec.denied",
-      buildExecEventPayload({
-        sessionKey,
-        runId,
-        host: "node",
-        command: cmdText,
-        reason: "security=deny",
-      }),
-    );
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "UNAVAILABLE", message: "SYSTEM_RUN_DISABLED: security=deny" },
-    });
-    return;
-  }
-
-  const requiresAsk = requiresExecApproval({
-    ask,
-    security,
-    analysisOk,
-    allowlistSatisfied,
-  });
-
-  const approvalDecision =
-    params.approvalDecision === "allow-once" || params.approvalDecision === "allow-always"
-      ? params.approvalDecision
-      : null;
-  const approvedByAsk = approvalDecision !== null || params.approved === true;
-  if (requiresAsk && !approvedByAsk) {
-    await sendNodeEvent(
-      client,
-      "exec.denied",
-      buildExecEventPayload({
-        sessionKey,
-        runId,
-        host: "node",
-        command: cmdText,
-        reason: "approval-required",
-      }),
-    );
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "UNAVAILABLE", message: "SYSTEM_RUN_DENIED: approval required" },
-    });
-    return;
-  }
-  if (approvalDecision === "allow-always" && security === "allowlist") {
-    if (analysisOk) {
-      for (const segment of segments) {
-        const pattern = segment.resolution?.resolvedPath ?? "";
-        if (pattern) {
-          addAllowlistEntry(approvals.file, agentId, pattern);
+    if (command === "system.execApprovals.set") {
+      const assertCurrent = () => runtime.signal?.throwIfAborted();
+      let params: SystemExecApprovalsSetParams;
+      let normalized: ExecApprovalsFile;
+      try {
+        params = decodeParams<SystemExecApprovalsSetParams>(frame.paramsJSON);
+        if (!params.file || typeof params.file !== "object") {
+          throw new Error("INVALID_REQUEST: exec approvals file required");
         }
+        const legacyAgentError = getLegacyExecApprovalsAgentError(params.file);
+        if (legacyAgentError) {
+          await response.invalid(legacyAgentError);
+          return;
+        }
+        normalized = normalizeExecApprovals(params.file);
+      } catch (err) {
+        await response.invalid(err);
+        return;
       }
+
+      let snapshot: ExecApprovalsSnapshot;
+      let context: ReturnType<typeof captureOpenClawStateWorkerContext>;
+      try {
+        context = captureOpenClawStateWorkerContext();
+        snapshot = await readExecApprovalsSnapshotAsync(context);
+        assertCurrent();
+      } catch (err) {
+        await response.error(classifyExecApprovalsStorageError(err), String(err));
+        return;
+      }
+
+      try {
+        requireExecApprovalsBaseHash(params, snapshot);
+      } catch (err) {
+        await response.invalid(err);
+        return;
+      }
+
+      let nextSnapshot: ExecApprovalsSnapshot | null;
+      try {
+        nextSnapshot = await updateExecApprovals(
+          {
+            baseHash: snapshot.hash,
+            assertCurrent,
+            update: { kind: "replace", file: normalized, preserveSocket: true },
+          },
+          context,
+        );
+      } catch (err) {
+        await response.error(classifyExecApprovalsStorageError(err), String(err));
+        return;
+      }
+
+      if (!nextSnapshot) {
+        await response.error(
+          "INVALID_REQUEST",
+          "INVALID_REQUEST: exec approvals changed; reload and retry",
+        );
+        return;
+      }
+
+      context.admission.assertCurrent();
+      assertCurrent();
+      await response.json(redactExecApprovals(nextSnapshot));
+      return;
     }
-  }
 
-  if (security === "allowlist" && (!analysisOk || !allowlistSatisfied) && !approvedByAsk) {
-    await sendNodeEvent(
-      client,
-      "exec.denied",
-      buildExecEventPayload({
-        sessionKey,
-        runId,
-        host: "node",
-        command: cmdText,
-        reason: "allowlist-miss",
-      }),
-    );
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "UNAVAILABLE", message: "SYSTEM_RUN_DENIED: allowlist miss" },
-    });
-    return;
-  }
-
-  if (allowlistMatches.length > 0) {
-    const seen = new Set<string>();
-    for (const match of allowlistMatches) {
-      if (!match?.pattern || seen.has(match.pattern)) {
-        continue;
+    if (
+      command === "system.which" ||
+      command === NODE_FS_LIST_DIR_COMMAND ||
+      command === NODE_TERMINAL_UPLOAD_COMMAND
+    ) {
+      try {
+        const params = decodeParams<Record<string, unknown>>(frame.paramsJSON);
+        if (command === "system.which") {
+          if (!Array.isArray(params.bins)) {
+            throw new Error("INVALID_REQUEST: bins required");
+          }
+          const env = sanitizeHostExecEnv({ blockPathOverrides: true });
+          const payload = await handleSystemWhich(params.bins, env);
+          await response.json(payload);
+        } else if (command === NODE_FS_LIST_DIR_COMMAND) {
+          if (params.path !== undefined && typeof params.path !== "string") {
+            throw new Error("INVALID_REQUEST: path must be a string");
+          }
+          await response.json(await listHostDirectories(params.path));
+        } else {
+          if (typeof params.name !== "string" || typeof params.contentBase64 !== "string") {
+            throw new Error("INVALID_REQUEST: terminal upload name and content are required");
+          }
+          await response.json(
+            await stageTerminalUpload({ name: params.name, contentBase64: params.contentBase64 }),
+          );
+        }
+      } catch (error) {
+        await response.invalid(error);
       }
-      seen.add(match.pattern);
-      recordAllowlistUse(
-        approvals.file,
-        agentId,
-        match,
-        cmdText,
-        segments[0]?.resolution?.resolvedPath,
+      return;
+    }
+
+    if (command === NODE_MCP_TOOLS_CALL_COMMAND) {
+      const signal = runtime.signal;
+      if (!mcpManager) {
+        await response.error("MCP_SERVER_UNAVAILABLE", "node host MCP is unavailable");
+        return;
+      }
+      let params: McpToolsCallParams;
+      try {
+        params = decodeMcpToolsCallParams(frame.paramsJSON);
+      } catch (error) {
+        await response.invalid(error);
+        return;
+      }
+      try {
+        const mcpResult = await mcpManager.callMcpTool({
+          ...params,
+          timeoutMs: frame.timeoutMs ?? undefined,
+          ...(signal ? { signal } : {}),
+        });
+        await response.send({
+          ok: true,
+          payload: boundMcpToolResultPayload(toLegacyMcpCallToolResult(mcpResult)),
+        });
+      } catch (error) {
+        if (error instanceof NodeHostMcpError || error instanceof McpSdkCompatibilityError) {
+          await response.error(error.code, error.message);
+          return;
+        }
+        await response.error(
+          "MCP_TOOL_ERROR",
+          truncateUtf16Safe(String(error), MCP_ERROR_MESSAGE_MAX_CHARS),
+        );
+      }
+      return;
+    }
+
+    if (command === NODE_AGENT_CLI_CLAUDE_RUN_COMMAND) {
+      await handleClaudeCliNodeInvoke({
+        frame,
+        client: invocationClient,
+        response,
+        skillBins,
+        runtime,
+      });
+      return;
+    }
+    try {
+      const { pluginCommandIo: io, pluginCommandContext: context } = runtime;
+      const pluginResult = await withNodeHostPluginInvocation(
+        { context, sessionKey: frame.sessionKey, signal: runtime.signal },
+        async (invokeContext) =>
+          command === NODE_WORKER_DESKTOP_COMPUTER_COMMAND
+            ? await invokeNodeWorkerComputerCommand({
+                paramsJSON: frame.paramsJSON,
+                computer: runtime.workerComputer!,
+                invoke: (innerCommand, paramsJSON) =>
+                  invokePlugin(innerCommand, paramsJSON, undefined, invokeContext),
+              })
+            : await invokePlugin(command, frame.paramsJSON, io, invokeContext),
       );
+      if (pluginResult !== null) {
+        await runtime.flushPluginCommandIo?.();
+        await response.send({ ok: true, payloadJSON: pluginResult });
+        return;
+      }
+    } catch (err) {
+      const failureResponse = runtime.canReportAbortedFailure?.(err)
+        ? createNodeInvokeResponder(client, frame)
+        : response;
+      await failureResponse.invalid(err);
+      return;
     }
-  }
 
-  if (params.needsScreenRecording === true) {
-    await sendNodeEvent(
-      client,
-      "exec.denied",
-      buildExecEventPayload({
-        sessionKey,
-        runId,
-        host: "node",
-        command: cmdText,
-        reason: "permission:screenRecording",
-      }),
+    if (command === "system.run.prepare") {
+      try {
+        const params = resolveNodeSkillCwdParam(
+          decodeParams<SystemRunPrepareParams>(frame.paramsJSON),
+          frame.nodeId,
+        );
+        if (
+          params.executionContext !== undefined &&
+          (preferMacAppExecHost || !validateSystemRunExecutionContext(params.executionContext))
+        ) {
+          throw new Error("executionContext invalid or unsupported");
+        }
+        const { getRuntimeConfig } = await import("../config/config.js");
+        const execPolicy = await resolveEffectiveSystemRunExecPolicy({
+          cfg: getRuntimeConfig(),
+          agentId: normalizeOptionalString(params.agentId),
+          requireSocket: preferMacAppExecHost,
+        });
+        const bindApproval =
+          params.security === undefined ||
+          params.ask === undefined ||
+          minSecurity(execPolicy.security, resolveExecSecurity(params.security)) !== "full" ||
+          maxAsk(execPolicy.ask, resolveExecAsk(params.ask)) !== "off" ||
+          params.strictInlineEval === true ||
+          execPolicy.agentExec?.strictInlineEval === true ||
+          execPolicy.globalExec?.strictInlineEval === true;
+        const prepared = await buildSystemRunApprovalPlan(params, bindApproval);
+        if (!prepared.ok) {
+          await response.error(
+            "INVALID_REQUEST",
+            prepared.reason === "unsupported-command-shape"
+              ? `${prepared.message}\nNo approval request was created for this attempt; this is not a user denial. Retry a supported single executable with an absolute path through the normal approval flow. This node approval path cannot bind script/interpreter payloads nested in its shell wrapper.`
+              : prepared.message,
+          );
+          return;
+        }
+        const prepareEnv = buildSystemRunPrepareCoverageEnv({
+          argv: prepared.plan.argv,
+          env: params.env ?? undefined,
+        });
+        if (!prepareEnv.ok) {
+          await response.error("INVALID_REQUEST", prepareEnv.message);
+          return;
+        }
+        const plan = {
+          ...prepared.plan,
+          policySnapshot: createExecApprovalPolicySnapshot({
+            file: execPolicy.approvals.file,
+            agentId: prepared.plan.agentId ?? undefined,
+          }),
+        };
+        await response.json({
+          plan,
+          execPolicy: {
+            security: execPolicy.security,
+            ask: execPolicy.ask,
+          },
+          allowAlwaysCoverage: bindApproval
+            ? await buildSystemRunAllowAlwaysCoverage({
+                argv: prepared.plan.argv,
+                rawCommand: typeof params.rawCommand === "string" ? params.rawCommand : null,
+                cwd: prepared.plan.cwd,
+                env: prepareEnv.env,
+                strictInlineEval: params.strictInlineEval === true,
+              })
+            : { complete: false, patterns: [] },
+        });
+      } catch (err) {
+        logWarn(
+          `node host system.run.prepare failed: ${err instanceof Error ? formatErrorStackWithMessage(err) : String(err)}`,
+        );
+        await response.invalid(err);
+      }
+      return;
+    }
+
+    if (command !== "system.run") {
+      await response.error("UNAVAILABLE", "command not supported");
+      return;
+    }
+
+    let params: SystemRunParams;
+    try {
+      params = resolveNodeSkillCwdParam(
+        decodeParams<SystemRunParams>(frame.paramsJSON),
+        frame.nodeId,
+      );
+    } catch (err) {
+      await response.invalid(err);
+      return;
+    }
+
+    if (!Array.isArray(params.command) || params.command.length === 0) {
+      await response.error("INVALID_REQUEST", "command required");
+      return;
+    }
+
+    await handleSystemRunInvoke({
+      params,
+      skillBins,
+      signal: runtime.signal,
+      runCommand,
+      sendNodeEvent: async (event, payload) => {
+        try {
+          await invocationClient.request("node.event", buildNodeEventParams(event, payload));
+        } catch {}
+      },
+      sendInvokeResult: response.send,
+      preferMacAppExecHost,
+    });
+  } catch (err) {
+    logWarn(
+      `node host invoke failed (command=${frame.command ?? "unknown"}, id=${frame.id}): ${String(err)}`,
     );
-    await sendInvokeResult(client, frame, {
-      ok: false,
-      error: { code: "UNAVAILABLE", message: "PERMISSION_MISSING: screenRecording" },
-    });
-    return;
+    await createNodeInvokeResponder(invocationClient, frame).error(
+      "UNAVAILABLE",
+      "node invocation failed",
+    );
   }
-
-  let execArgv = argv;
-  if (
-    security === "allowlist" &&
-    isWindows &&
-    !approvedByAsk &&
-    shellCommand &&
-    analysisOk &&
-    allowlistSatisfied &&
-    segments.length === 1 &&
-    segments[0]?.argv.length > 0
-  ) {
-    execArgv = segments[0].argv;
-  }
-
-  const result = await runCommand(
-    execArgv,
-    params.cwd?.trim() || undefined,
-    env,
-    params.timeoutMs ?? undefined,
-  );
-  if (result.truncated) {
-    const suffix = "... (truncated)";
-    if (result.stderr.trim().length > 0) {
-      result.stderr = `${result.stderr}\n${suffix}`;
-    } else {
-      result.stdout = `${result.stdout}\n${suffix}`;
-    }
-  }
-  await sendExecFinishedEvent({ client, sessionKey, runId, cmdText, result });
-
-  await sendInvokeResult(client, frame, {
-    ok: true,
-    payloadJSON: JSON.stringify({
-      exitCode: result.exitCode,
-      timedOut: result.timedOut,
-      success: result.success,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      error: result.error ?? null,
-    }),
-  });
 }
 
-function decodeParams<T>(raw?: string | null): T {
-  if (!raw) {
-    throw new Error("INVALID_REQUEST: paramsJSON required");
+function decodeMcpToolsCallParams(raw?: string | null) {
+  const value = decodeParams<unknown>(raw);
+  if (!isRecord(value)) {
+    throw new Error("INVALID_REQUEST: MCP tool params must be an object");
   }
-  return JSON.parse(raw) as T;
-}
-
-export function coerceNodeInvokePayload(payload: unknown): NodeInvokeRequestPayload | null {
-  if (!payload || typeof payload !== "object") {
-    return null;
+  const server = typeof value.server === "string" ? value.server.trim() : "";
+  const tool = typeof value.tool === "string" ? value.tool.trim() : "";
+  if (!server || !tool) {
+    throw new Error("INVALID_REQUEST: server and tool required");
   }
-  const obj = payload as Record<string, unknown>;
-  const id = typeof obj.id === "string" ? obj.id.trim() : "";
-  const nodeId = typeof obj.nodeId === "string" ? obj.nodeId.trim() : "";
-  const command = typeof obj.command === "string" ? obj.command.trim() : "";
-  if (!id || !nodeId || !command) {
-    return null;
+  if (value.arguments !== undefined && !isRecord(value.arguments)) {
+    throw new Error("INVALID_REQUEST: arguments must be an object");
   }
-  const paramsJSON =
-    typeof obj.paramsJSON === "string"
-      ? obj.paramsJSON
-      : obj.params !== undefined
-        ? JSON.stringify(obj.params)
-        : null;
-  const timeoutMs = typeof obj.timeoutMs === "number" ? obj.timeoutMs : null;
-  const idempotencyKey = typeof obj.idempotencyKey === "string" ? obj.idempotencyKey : null;
+  const elicitationId = z.uuid().optional().parse(value.elicitationId);
   return {
-    id,
-    nodeId,
-    command,
-    paramsJSON,
-    timeoutMs,
-    idempotencyKey,
+    server,
+    tool,
+    ...(elicitationId ? { elicitationId } : {}),
+    ...(value.arguments ? { arguments: value.arguments } : {}),
   };
-}
-
-async function sendInvokeResult(
-  client: GatewayClient,
-  frame: NodeInvokeRequestPayload,
-  result: {
-    ok: boolean;
-    payload?: unknown;
-    payloadJSON?: string | null;
-    error?: { code?: string; message?: string } | null;
-  },
-) {
-  try {
-    await client.request("node.invoke.result", buildNodeInvokeResultParams(frame, result));
-  } catch {
-    // ignore: node invoke responses are best-effort
-  }
-}
-
-export function buildNodeInvokeResultParams(
-  frame: NodeInvokeRequestPayload,
-  result: {
-    ok: boolean;
-    payload?: unknown;
-    payloadJSON?: string | null;
-    error?: { code?: string; message?: string } | null;
-  },
-): {
-  id: string;
-  nodeId: string;
-  ok: boolean;
-  payload?: unknown;
-  payloadJSON?: string;
-  error?: { code?: string; message?: string };
-} {
-  const params: {
-    id: string;
-    nodeId: string;
-    ok: boolean;
-    payload?: unknown;
-    payloadJSON?: string;
-    error?: { code?: string; message?: string };
-  } = {
-    id: frame.id,
-    nodeId: frame.nodeId,
-    ok: result.ok,
-  };
-  if (result.payload !== undefined) {
-    params.payload = result.payload;
-  }
-  if (typeof result.payloadJSON === "string") {
-    params.payloadJSON = result.payloadJSON;
-  }
-  if (result.error) {
-    params.error = result.error;
-  }
-  return params;
-}
-
-async function sendNodeEvent(client: GatewayClient, event: string, payload: unknown) {
-  try {
-    await client.request("node.event", {
-      event,
-      payloadJSON: payload ? JSON.stringify(payload) : null,
-    });
-  } catch {
-    // ignore: node events are best-effort
-  }
 }

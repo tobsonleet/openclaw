@@ -1,145 +1,364 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { describe, expect, test, vi } from "vitest";
-import type { ResolvedGatewayAuth } from "./auth.js";
-import { createGatewayHttpServer } from "./server-http.js";
+import { beforeAll, describe, expect, test, vi } from "vitest";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { resolveRequestClientIp } from "../plugin-sdk/webhook-ingress.js";
+import type { PluginHttpRouteRegistration } from "../plugins/registry.js";
+import { getPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { authorizeOperatorScopesForMethod } from "./method-scopes.js";
+import { canonicalizePathVariant } from "./security-path.js";
+import {
+  AUTH_NONE,
+  AUTH_TOKEN,
+  buildChannelPathFuzzCorpus,
+  createHooksHandler,
+  createTestGatewayServer,
+  expectUnauthorizedResponse,
+  expectUnauthorizedVariants,
+  sendRequest,
+} from "./server-http.test-harness.js";
+import { createGatewayTestRegistry } from "./server/__tests__/test-utils.js";
+import {
+  createGatewayPluginRequestHandler,
+  isPluginAuthenticatedRoutePath,
+  shouldEnforceGatewayAuthForPluginPath,
+} from "./server/plugins-http.js";
 import { withTempConfig } from "./test-temp-config.js";
 
-function createRequest(params: {
-  path: string;
-  authorization?: string;
-  method?: string;
-}): IncomingMessage {
-  const headers: Record<string, string> = {
-    host: "localhost:18789",
-  };
-  if (params.authorization) {
-    headers.authorization = params.authorization;
-  }
-  return {
-    method: params.method ?? "GET",
-    url: params.path,
-    headers,
-    socket: { remoteAddress: "127.0.0.1" },
-  } as IncomingMessage;
-}
-
-function createResponse(): {
-  res: ServerResponse;
-  setHeader: ReturnType<typeof vi.fn>;
-  end: ReturnType<typeof vi.fn>;
-  getBody: () => string;
-} {
-  const setHeader = vi.fn();
-  let body = "";
-  const end = vi.fn((chunk?: unknown) => {
-    if (typeof chunk === "string") {
-      body = chunk;
-      return;
-    }
-    if (chunk == null) {
-      body = "";
-      return;
-    }
-    body = JSON.stringify(chunk);
+type ServerOptions = Parameters<typeof createTestGatewayServer>[0];
+type RequestOptions = Parameters<typeof sendRequest>[1];
+type Request = (
+  path: string,
+  options?: Omit<RequestOptions, "path">,
+) => ReturnType<typeof sendRequest>;
+const log = createSubsystemLogger("test/plugin-http-auth");
+const requestFor =
+  (server: Parameters<typeof sendRequest>[0]): Request =>
+  (path, options) =>
+    sendRequest(server, { path, ...options });
+function withServer(
+  run: (request: Request, server: Parameters<typeof sendRequest>[0]) => Promise<void>,
+  overrides: ServerOptions["overrides"] = {},
+  resolvedAuth = AUTH_TOKEN,
+  cfg: Parameters<typeof withTempConfig>[0]["cfg"] = { gateway: { trustedProxies: [] } },
+) {
+  return withTempConfig({
+    prefix: "plugin-http-auth-",
+    cfg,
+    run: async () => {
+      const server = createTestGatewayServer({ resolvedAuth, overrides });
+      await run(requestFor(server), server);
+    },
   });
-  const res = {
-    headersSent: false,
-    statusCode: 200,
-    setHeader,
-    end,
-  } as unknown as ServerResponse;
-  return {
-    res,
-    setHeader,
-    end,
-    getBody: () => body,
-  };
 }
-
-async function dispatchRequest(
-  server: ReturnType<typeof createGatewayHttpServer>,
-  req: IncomingMessage,
-  res: ServerResponse,
-): Promise<void> {
-  server.emit("request", req, res);
-  await new Promise((resolve) => setImmediate(resolve));
+function pluginRoutes(
+  routes: [string, PluginHttpRouteRegistration["handler"], Partial<PluginHttpRouteRegistration>][],
+) {
+  const httpRoutes = routes.map(([path, handler, options]) => ({
+    pluginId: path,
+    path,
+    handler,
+    match: "exact" as const,
+    auth: "plugin" as const,
+    ...options,
+  }));
+  const registry = createGatewayTestRegistry({ httpRoutes });
+  return { registry, handlePluginRequest: createGatewayPluginRequestHandler({ registry, log }) };
 }
+function respond(res: ServerResponse, body: string) {
+  res.statusCode = 200;
+  res.end(body);
+  return true;
+}
+function expectResponse(
+  response: Awaited<ReturnType<typeof sendRequest>>,
+  status: number,
+  body: string,
+) {
+  expect(response.res.statusCode).toBe(status);
+  expect(response.getBody()).toBe(body);
+}
+function claimingPlugin(paths?: string[]) {
+  return vi.fn(async (req: IncomingMessage, res: ServerResponse) => {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    return !paths || paths.includes(pathname) ? respond(res, "plugin-owned") : false;
+  });
+}
+const callbackPath = "/api/channels/mattermost/command";
+const profilePath = "/api/channels/nostr/default/profile";
 
 describe("gateway plugin HTTP auth boundary", () => {
-  test("requires gateway auth for /api/channels/* plugin routes and allows authenticated pass-through", async () => {
-    const resolvedAuth: ResolvedGatewayAuth = {
-      mode: "token",
-      token: "test-token",
-      password: undefined,
-      allowTailscale: false,
-    };
+  beforeAll(async () => {
+    await import("./control-ui.js");
+  });
 
-    await withTempConfig({
-      cfg: { gateway: { trustedProxies: [] } },
-      prefix: "openclaw-plugin-http-auth-test-",
-      run: async () => {
-        const handlePluginRequest = vi.fn(async (req: IncomingMessage, res: ServerResponse) => {
-          const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
-          if (pathname === "/api/channels/nostr/default/profile") {
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/json; charset=utf-8");
-            res.end(JSON.stringify({ ok: true, route: "channel" }));
-            return true;
+  test.each([
+    ["preview", true, "GET", 200, 'content="OpenClaw dashboard"'],
+    ["preview", false, "GET", 404, "Not Found"],
+    ["approval", true, "GET", 503, "Web app assets not found"],
+    ["approval", true, "POST", 404, "Not Found"],
+    ["approval", false, "GET", 404, "Not Found"],
+  ] as const)(
+    "reserves %s routes ahead of plugins (UI: %s, method: %s)",
+    async (surface, controlUiEnabled, method, status, body) => {
+      const plugin = claimingPlugin();
+      const preview = surface === "preview";
+      await withServer(
+        async (request) => {
+          const response = await request(
+            preview ? "/control/share/dashboard/example/session" : "/approve/plugin%3Arequest.json",
+            preview ? { host: "gateway.example.test" } : { method },
+          );
+          expect(response.res.statusCode).toBe(status);
+          expect(response.getBody()).toContain(body);
+          if (preview) {
+            for (const path of ["/control/share", "/control/share/api/private"]) {
+              expect((await request(path)).res.statusCode).toBe(404);
+            }
           }
-          if (pathname === "/plugin/public") {
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/json; charset=utf-8");
-            res.end(JSON.stringify({ ok: true, route: "public" }));
-            return true;
-          }
-          return false;
-        });
+          expect(plugin).not.toHaveBeenCalled();
+        },
+        {
+          controlUiEnabled,
+          controlUiBasePath: preview ? "/control" : "",
+          ...(preview ? {} : { controlUiRoot: { kind: "missing" as const } }),
+          handlePluginRequest: plugin,
+        },
+        preview ? AUTH_TOKEN : AUTH_NONE,
+      );
+    },
+  );
 
-        const server = createGatewayHttpServer({
-          canvasHost: null,
-          clients: new Set(),
-          controlUiEnabled: false,
-          controlUiBasePath: "/__control__",
-          openAiChatCompletionsEnabled: false,
-          openResponsesEnabled: false,
-          handleHooksRequest: async () => false,
-          handlePluginRequest,
-          resolvedAuth,
-        });
-
-        const unauthenticated = createResponse();
-        await dispatchRequest(
-          server,
-          createRequest({ path: "/api/channels/nostr/default/profile" }),
-          unauthenticated.res,
-        );
-        expect(unauthenticated.res.statusCode).toBe(401);
-        expect(unauthenticated.getBody()).toContain("Unauthorized");
-        expect(handlePluginRequest).not.toHaveBeenCalled();
-
-        const authenticated = createResponse();
-        await dispatchRequest(
-          server,
-          createRequest({
-            path: "/api/channels/nostr/default/profile",
+  test.each(["write-default", "trusted-operator"] as const)(
+    "preserves %s runtime authority for shared-secret bearer auth",
+    async (surface) => {
+      const trusted = surface === "trusted-operator";
+      const scopes: string[][] = [];
+      const allowed: boolean[] = [];
+      const { handlePluginRequest } = pluginRoutes([
+        [
+          "/secure-hook",
+          async (_req, res) => {
+            const observed = getPluginRuntimeGatewayRequestScope()?.client?.connect?.scopes ?? [];
+            scopes.push([...observed]);
+            allowed.push(
+              authorizeOperatorScopesForMethod(trusted ? "set-heartbeats" : "node.invoke", observed)
+                .allowed,
+            );
+            return respond(res, "ok");
+          },
+          { pluginId: "runtime-scope", auth: "gateway", gatewayRuntimeScopeSurface: surface },
+        ],
+      ]);
+      await withServer(
+        async (request) => {
+          const response = await request("/secure-hook", {
             authorization: "Bearer test-token",
-          }),
-          authenticated.res,
-        );
-        expect(authenticated.res.statusCode).toBe(200);
-        expect(authenticated.getBody()).toContain('"route":"channel"');
+            headers: trusted ? {} : { "x-openclaw-scopes": "operator.read" },
+          });
+          expectResponse(response, 200, "ok");
+        },
+        { handlePluginRequest, shouldEnforcePluginGatewayAuth: () => true },
+      );
+      expect(scopes).toEqual([
+        trusted
+          ? expect.arrayContaining(["operator.admin", "operator.read", "operator.write"])
+          : ["operator.write"],
+      ]);
+      expect(allowed).toEqual([true]);
+    },
+  );
 
-        const unauthenticatedPublic = createResponse();
-        await dispatchRequest(
-          server,
-          createRequest({ path: "/plugin/public" }),
-          unauthenticatedPublic.res,
-        );
-        expect(unauthenticatedPublic.res.statusCode).toBe(200);
-        expect(unauthenticatedPublic.getBody()).toContain('"route":"public"');
+  test.each([callbackPath, profilePath])(
+    "limits Mattermost auth bypass to its own channel (%s)",
+    async (path) => {
+      const plugin = claimingPlugin(
+        path === callbackPath ? [callbackPath, profilePath] : [profilePath],
+      );
+      await withServer(
+        async (request) => {
+          if (path === callbackPath) {
+            expectResponse(await request(callbackPath, { method: "POST" }), 200, "plugin-owned");
+            expectUnauthorizedResponse(await request(profilePath));
+          } else {
+            expectUnauthorizedResponse(await request(profilePath, { method: "POST" }));
+            expect(plugin).not.toHaveBeenCalled();
+          }
+        },
+        { handlePluginRequest: plugin },
+        AUTH_TOKEN,
+        {
+          gateway: { trustedProxies: [] },
+          channels: { mattermost: { commands: { callbackPath: path } } },
+        },
+      );
+    },
+  );
 
-        expect(handlePluginRequest).toHaveBeenCalledTimes(2);
+  test("routes unattributable proxy traffic only to plugin-authenticated webhooks", async () => {
+    const ips: Array<string | undefined> = [];
+    const { registry, handlePluginRequest } = pluginRoutes([
+      [
+        "/googlechat",
+        async (req, res) => {
+          ips.push(resolveRequestClientIp(req));
+          return respond(res, "ok");
+        },
+        { pluginId: "googlechat" },
+      ],
+      [
+        "/plugins/diffs",
+        async (_req, res) => respond(res, "plugin-prefix"),
+        { pluginId: "diffs", match: "prefix" },
+      ],
+    ]);
+    const hooks = vi.fn(async (req: IncomingMessage, res: ServerResponse) =>
+      req.url?.startsWith("/plugins/diffs") ? respond(res, "hooks") : false,
+    );
+    await withServer(
+      async (request) => {
+        const proxy = (path: string, method = "GET") =>
+          request(path, {
+            method,
+            remoteAddress: "127.0.0.1",
+            headers: { "x-forwarded-for": "198.51.100.20" },
+          });
+        expect((await proxy("/googlechat", "POST")).res.statusCode).toBe(200);
+        expect(ips).toEqual(["127.0.0.1"]);
+        expectResponse(await proxy("/plugins/diffs/view"), 200, "plugin-prefix");
+        expect(hooks).not.toHaveBeenCalled();
+        const gateway = await proxy("/ready");
+        expect(gateway.res.statusCode).toBe(403);
+        expect(gateway.getBody()).toContain("proxy_attribution_required");
       },
+      {
+        handlePluginRequest,
+        handleHooksRequest: hooks,
+        shouldEnforcePluginGatewayAuth: (path) =>
+          shouldEnforceGatewayAuthForPluginPath(registry, path),
+        isPluginAuthenticatedRoute: (path) => isPluginAuthenticatedRoutePath(registry, path),
+      },
+    );
+  });
+
+  test("gives a webhook the Gateway-attributed client address and no caller", async () => {
+    const seen: unknown[] = [];
+    const { handlePluginRequest } = pluginRoutes([
+      [
+        "/googlechat",
+        async (req, res) => {
+          // The plugin passes no proxy list of its own: only the Gateway's attribution applies.
+          seen.push(resolveRequestClientIp(req), getPluginRuntimeGatewayRequestScope()?.client);
+          return respond(res, "ok");
+        },
+        { pluginId: "googlechat" },
+      ],
+    ]);
+    await withServer(
+      async (request) => {
+        const response = await request("/googlechat", {
+          method: "POST",
+          remoteAddress: "127.0.0.1",
+          headers: { "x-forwarded-for": "198.51.100.20" },
+        });
+        expectResponse(response, 200, "ok");
+      },
+      { handlePluginRequest },
+      AUTH_TOKEN,
+      { gateway: { trustedProxies: ["127.0.0.1"] } },
+    );
+    expect(seen).toEqual(["198.51.100.20", undefined]);
+  });
+
+  test("protects canonical and encoded channel paths while leaving wildcard routes ungated", async () => {
+    const plugin = vi.fn(async (req: IncomingMessage, res: ServerResponse) => {
+      const path = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (canonicalizePathVariant(path) === profilePath) {
+        return respond(res, "channel");
+      }
+      return path === "/googlechat" ? respond(res, "wildcard") : false;
     });
+    await withServer(
+      async (request) => {
+        for (const path of [
+          "/googlechat",
+          profilePath,
+          "/api%2525252fchannels%2525252fnostr%2525252fdefault%2525252fprofile",
+        ]) {
+          const isPublic = path === "/googlechat";
+          const unauthenticated = await request(path);
+          if (isPublic) {
+            expectResponse(unauthenticated, 200, "wildcard");
+          } else {
+            expectUnauthorizedResponse(unauthenticated);
+          }
+          const authenticated = await request(path, { authorization: "Bearer test-token" });
+          expectResponse(authenticated, 200, isPublic ? "wildcard" : "channel");
+        }
+      },
+      { handlePluginRequest: plugin },
+    );
+  });
+
+  test("enforces auth before plugin handlers on encoded protected-path variants", async () => {
+    const plugin = claimingPlugin();
+    await withServer(
+      async (_request, server) => {
+        await expectUnauthorizedVariants({
+          server,
+          variants: buildChannelPathFuzzCorpus().filter((variant) => variant.path.includes("%")),
+        });
+        expect(plugin).not.toHaveBeenCalled();
+      },
+      { handlePluginRequest: plugin },
+    );
+  });
+
+  test("rejects query-token hooks requests with bindHost=::", async () => {
+    await withServer(
+      async (request) => {
+        const response = await request("/hooks/wake?token=bad");
+        expect(response.res.statusCode).toBe(400);
+        expect(response.getBody()).toContain("Hook token must be provided");
+      },
+      { handleHooksRequest: createHooksHandler("::") },
+      AUTH_NONE,
+    );
+  });
+
+  test("finishes an admitted gateway-auth plugin request after its credential rotates", async () => {
+    let resolvedAuth = AUTH_TOKEN;
+    const entered = createDeferredCore();
+    const release = createDeferredCore();
+    const { handlePluginRequest } = pluginRoutes([
+      [
+        "/secure-hook",
+        async (_req, res) => {
+          entered.resolve();
+          await release.promise;
+          await getPluginRuntimeGatewayRequestScope()?.revalidate?.();
+          return respond(res, "finished");
+        },
+        { pluginId: "rotation", auth: "gateway" },
+      ],
+    ]);
+    await withServer(
+      async (request) => {
+        const pending = request("/secure-hook", { authorization: "Bearer test-token" });
+        await entered.promise;
+        resolvedAuth = { ...AUTH_TOKEN, token: "rotated-token" };
+        release.resolve();
+        expectResponse(await pending, 200, "finished");
+        // Rotation applies to the next request.
+        expectUnauthorizedResponse(
+          await request("/secure-hook", { authorization: "Bearer test-token" }),
+        );
+      },
+      {
+        handlePluginRequest,
+        shouldEnforcePluginGatewayAuth: () => true,
+        getResolvedAuth: () => resolvedAuth,
+      },
+    );
   });
 });

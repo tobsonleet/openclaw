@@ -1,163 +1,127 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import {
-  buildParseArgv,
-  getFlagValue,
-  getCommandPath,
-  getPrimaryCommand,
-  getPositiveIntFlagValue,
-  getVerboseFlag,
-  hasHelpOrVersion,
-  hasFlag,
-  shouldMigrateState,
-  shouldMigrateStateFromPath,
-} from "./argv.js";
+  isHelpOrVersionInvocation,
+  normalizeGeneratedHelpCommandArgv,
+  normalizeRootHelpTargetArgv,
+} from "./argv-invocation.js";
+import * as cliArgv from "./argv.js";
 
-describe("argv helpers", () => {
-  it("detects help/version flags", () => {
-    expect(hasHelpOrVersion(["node", "openclaw", "--help"])).toBe(true);
-    expect(hasHelpOrVersion(["node", "openclaw", "-V"])).toBe(true);
-    expect(hasHelpOrVersion(["node", "openclaw", "status"])).toBe(false);
-  });
+const cli = (args: string) => ["node", "openclaw", ...args.split(" ")];
 
-  it("extracts command path ignoring flags and terminator", () => {
-    expect(getCommandPath(["node", "openclaw", "status", "--json"], 2)).toEqual(["status"]);
-    expect(getCommandPath(["node", "openclaw", "agents", "list"], 2)).toEqual(["agents", "list"]);
-    expect(getCommandPath(["node", "openclaw", "status", "--", "ignored"], 2)).toEqual(["status"]);
-  });
+it.each([
+  ["--profile work backup help -h", "--profile work backup help"],
+  ["docs help --help"],
+  ["plugins help list --help", "plugins list --help"],
+  ["backup help -- --help"],
+  ["plugins help -- list", "plugins list --help"],
+  ["plugins help list -- --help"],
+])("normalizes generated help commands: %s", (argv, expected = argv) => {
+  expect(normalizeGeneratedHelpCommandArgv(cli(argv))).toEqual(cli(expected));
+});
 
-  it("returns primary command", () => {
-    expect(getPrimaryCommand(["node", "openclaw", "agents", "list"])).toBe("agents");
-    expect(getPrimaryCommand(["node", "openclaw"])).toBeNull();
-  });
+it.each([
+  ["help --help"],
+  ["help plugins list --help", "plugins list --help"],
+  ["help plugins -- list", "plugins list --help"],
+  ["help plugins list -- --profile work"],
+])("normalizes root help targets: %s", (argv, expected = argv) => {
+  expect(normalizeRootHelpTargetArgv(cli(argv))).toEqual(cli(expected));
+});
 
-  it("parses boolean flags and ignores terminator", () => {
-    expect(hasFlag(["node", "openclaw", "status", "--json"], "--json")).toBe(true);
-    expect(hasFlag(["node", "openclaw", "--", "--json"], "--json")).toBe(false);
-  });
+it("allows final command metadata to lift no-color after boolean command flags", () => {
+  expect(
+    cliArgv.normalizeRootNoColorArgv(cli("doctor --lint --json --no-color"), {
+      shouldPreserveNoColor: ({ remainingArgs, noColorIndex }) =>
+        remainingArgs[noColorIndex - 1] === "--message",
+    }),
+  ).toEqual(cli("--no-color doctor --lint --json"));
+});
 
-  it("extracts flag values with equals and missing values", () => {
-    expect(getFlagValue(["node", "openclaw", "status", "--timeout", "5000"], "--timeout")).toBe(
-      "5000",
-    );
-    expect(getFlagValue(["node", "openclaw", "status", "--timeout=2500"], "--timeout")).toBe(
-      "2500",
-    );
-    expect(getFlagValue(["node", "openclaw", "status", "--timeout"], "--timeout")).toBeNull();
-    expect(getFlagValue(["node", "openclaw", "status", "--timeout", "--json"], "--timeout")).toBe(
-      null,
-    );
-    expect(getFlagValue(["node", "openclaw", "--", "--timeout=99"], "--timeout")).toBeUndefined();
-  });
+it.each([
+  ["doctor --log-level=trace --json", "--log-level=trace doctor --json"],
+  ["--profile work doctor --log-level debug", "--profile work --log-level debug doctor"],
+  ["agent --message --log-level debug"],
+  ["nodes run -- --log-level debug"],
+  ["doctor --log-level --json"],
+])("normalizes root --log-level before command parsing: %s", (argv, expected = argv) => {
+  expect(cliArgv.normalizeRootLogLevelArgv(cli(argv))).toEqual(cli(expected));
+});
 
-  it("parses verbose flags", () => {
-    expect(getVerboseFlag(["node", "openclaw", "status", "--verbose"])).toBe(true);
-    expect(getVerboseFlag(["node", "openclaw", "status", "--debug"])).toBe(false);
-    expect(getVerboseFlag(["node", "openclaw", "status", "--debug"], { includeDebug: true })).toBe(
-      true,
-    );
-  });
+it("preserves log-level when final command metadata owns the option", () => {
+  const argv = cli("plugin-cmd --log-level debug");
 
-  it("parses positive integer flag values", () => {
-    expect(getPositiveIntFlagValue(["node", "openclaw", "status"], "--timeout")).toBeUndefined();
-    expect(
-      getPositiveIntFlagValue(["node", "openclaw", "status", "--timeout"], "--timeout"),
-    ).toBeNull();
-    expect(
-      getPositiveIntFlagValue(["node", "openclaw", "status", "--timeout", "5000"], "--timeout"),
-    ).toBe(5000);
-    expect(
-      getPositiveIntFlagValue(["node", "openclaw", "status", "--timeout", "nope"], "--timeout"),
-    ).toBeUndefined();
-  });
+  expect(
+    cliArgv.normalizeRootLogLevelArgv(argv, {
+      shouldPreserveLogLevel: ({ remainingArgs, logLevelIndex }) =>
+        remainingArgs[logLevelIndex] === "--log-level",
+    }),
+  ).toEqual(argv);
+});
 
-  it("builds parse argv from raw args", () => {
-    const nodeArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node", "openclaw", "status"],
-    });
-    expect(nodeArgv).toEqual(["node", "openclaw", "status"]);
+it.each([
+  ["external-plugin tools help", true],
+  ["agent --message help", false],
+  ["nodes invoke -- help", false],
+  ["-- help config", true],
+  ["config -- help", true],
+  ["--version", true],
+] as const)("detects help/version invocations: %s", (argv, expected) => {
+  expect(isHelpOrVersionInvocation(cli(argv))).toBe(expected);
+});
 
-    const versionedNodeArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node-22", "openclaw", "status"],
-    });
-    expect(versionedNodeArgv).toEqual(["node-22", "openclaw", "status"]);
+it("detects root-only version invocations with a profile", () => {
+  expect(cliArgv.isRootVersionInvocation(cli("--profile work -v"))).toBe(true);
+});
 
-    const versionedNodeWindowsArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node-22.2.0.exe", "openclaw", "status"],
-    });
-    expect(versionedNodeWindowsArgv).toEqual(["node-22.2.0.exe", "openclaw", "status"]);
+it("limits simple help fast paths to root options, a command, and help", () => {
+  const commands = new Set(["setup"]);
+  expect(cliArgv.isSimpleCommandHelpInvocation(cli("--profile work setup --help"), commands)).toBe(
+    true,
+  );
+  expect(cliArgv.isSimpleCommandHelpInvocation(cli("setup --workspace --help"), commands)).toBe(
+    false,
+  );
+  expect(cliArgv.isSimpleCommandHelpInvocation(cli("setup --profile work --help"), commands)).toBe(
+    false,
+  );
+  expect(cliArgv.isSimpleCommandHelpInvocation(cli("--help setup"), commands)).toBe(false);
+});
 
-    const versionedNodePatchlessArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node-22.2", "openclaw", "status"],
-    });
-    expect(versionedNodePatchlessArgv).toEqual(["node-22.2", "openclaw", "status"]);
+it("returns null when routed command sees unknown options", () => {
+  expect(
+    cliArgv.getCommandPositionalsWithRootOptions(cli("config get --mystery value update.channel"), {
+      commandPath: ["config", "get"],
+      booleanFlags: ["--json"],
+    }),
+  ).toBeNull();
+});
 
-    const versionedNodeWindowsPatchlessArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node-22.2.exe", "openclaw", "status"],
-    });
-    expect(versionedNodeWindowsPatchlessArgv).toEqual(["node-22.2.exe", "openclaw", "status"]);
+it("ignores boolean flags after the terminator", () => {
+  expect(cliArgv.hasFlag(cli("-- --json"), "--json")).toBe(false);
+});
 
-    const versionedNodeWithPathArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["/usr/bin/node-22.2.0", "openclaw", "status"],
-    });
-    expect(versionedNodeWithPathArgv).toEqual(["/usr/bin/node-22.2.0", "openclaw", "status"]);
+it.each([
+  ["-- --timeout=99", undefined],
+  ["status --timeout 100 --timeout=200", "200"],
+] as const)("extracts flag values: %s", (argv, expected) => {
+  expect(cliArgv.getFlagValue(cli(argv), "--timeout")).toBe(expected);
+});
 
-    const nodejsArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["nodejs", "openclaw", "status"],
-    });
-    expect(nodejsArgv).toEqual(["nodejs", "openclaw", "status"]);
+it("parses verbose flags", () => {
+  expect(cliArgv.getVerboseFlag(cli("status --verbose"))).toBe(true);
+  expect(cliArgv.getVerboseFlag(cli("status --debug"))).toBe(true);
+});
 
-    const nonVersionedNodeArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["node-dev", "openclaw", "status"],
-    });
-    expect(nonVersionedNodeArgv).toEqual(["node", "openclaw", "node-dev", "openclaw", "status"]);
+it.each(["status --timeout", "status --timeout 0"])("rejects invalid integer: %s", (argv) => {
+  expect(cliArgv.getPositiveIntFlagValue(cli(argv), "--timeout")).toBeNull();
+});
 
-    const directArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["openclaw", "status"],
-    });
-    expect(directArgv).toEqual(["node", "openclaw", "status"]);
-
-    const bunArgv = buildParseArgv({
-      programName: "openclaw",
-      rawArgs: ["bun", "src/entry.ts", "status"],
-    });
-    expect(bunArgv).toEqual(["bun", "src/entry.ts", "status"]);
-  });
-
-  it("builds parse argv from fallback args", () => {
-    const fallbackArgv = buildParseArgv({
-      programName: "openclaw",
-      fallbackArgv: ["status"],
-    });
-    expect(fallbackArgv).toEqual(["node", "openclaw", "status"]);
-  });
-
-  it("decides when to migrate state", () => {
-    expect(shouldMigrateState(["node", "openclaw", "status"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "health"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "sessions"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "config", "get", "update"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "config", "unset", "update"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "models", "list"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "models", "status"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "memory", "status"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "agent", "--message", "hi"])).toBe(false);
-    expect(shouldMigrateState(["node", "openclaw", "agents", "list"])).toBe(true);
-    expect(shouldMigrateState(["node", "openclaw", "message", "send"])).toBe(true);
-  });
-
-  it("reuses command path for migrate state decisions", () => {
-    expect(shouldMigrateStateFromPath(["status"])).toBe(false);
-    expect(shouldMigrateStateFromPath(["config", "get"])).toBe(false);
-    expect(shouldMigrateStateFromPath(["models", "status"])).toBe(false);
-    expect(shouldMigrateStateFromPath(["agents", "list"])).toBe(true);
-  });
+it.each([
+  [["openclaw", "status"], cli("status")],
+  [
+    ["bun", "src/entry.ts", "status"],
+    ["bun", "src/entry.ts", "status"],
+  ],
+] as const)("builds parse argv from raw args: %j", (rawArgs, expected) => {
+  expect(cliArgv.buildParseArgv([...rawArgs])).toEqual([...expected]);
 });
